@@ -17,6 +17,22 @@ async function audit(entry:any){
   const {error}=await sb.from("doinglio_wa_message_audit").upsert(entry,{onConflict:"event_key",ignoreDuplicates:true});
   if(error)throw new Error("AUDIT_WRITE_FAILED:"+error.message);
 }
+// A subscriber is explicitly attached to the existing installation, never made an admin.
+// Pin the database at authorization time: if the installation is later switched to a
+// different company, its subscriber binding must be reviewed before querying again.
+async function installationsForPhone(phone:string){
+  const own=await sb.from("doinglio_core_installations").select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+  if(own.error||own.data?.length)return own;
+  const assigned=await sb.from("doinglio_phone_installation_access").select("installation_id,database_name")
+    .eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+  if(assigned.error)return {data:null,error:assigned.error};
+  if(!assigned.data)return {data:[],error:null};
+  const linked=await sb.from("doinglio_core_installations").select("database_name,station_ids")
+    .eq("installation_id",assigned.data.installation_id).eq("specialist_key","capitan-rodolfo").maybeSingle();
+  if(linked.error)return {data:null,error:linked.error};
+  if(!linked.data||String(linked.data.database_name).toLowerCase()!==String(assigned.data.database_name).toLowerCase())return {data:[],error:null};
+  return {data:[linked.data],error:null};
+}
 function detailResponse(job:any,phone:string,messageId:string){
   const m=job.result_metadata||{};
   const base={ok:true,handled:true,allowed:true,message_id:messageId,phone};
@@ -131,8 +147,7 @@ Deno.serve(async(req:Request)=>{
       .select("display_name,station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
     if(ae)return reply({ok:false,error:"COMPANY_ACCESS_LOOKUP_FAILED"},500);
     const stations=Array.isArray(access?.station_ids)?access.station_ids.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0):[];
-    const {data:installations,error:ie}=await sb.from("doinglio_core_installations")
-      .select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+    const {data:installations,error:ie}=await installationsForPhone(phone);
     if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
     const linked=(installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.some(n=>stations.includes(Number(n))));
     const companies=[...new Set(linked.map(i=>String(i.database_name)))];
@@ -142,7 +157,7 @@ Deno.serve(async(req:Request)=>{
     const db=companies[0];const label=db.toLowerCase()==="sisrl"?"Si SRL":db;
     const name=String(access?.display_name||"").trim();
     await audit({event_key:"company:"+messageId+":capitan",message_id:messageId,phone_e164:phone,
-      specialist_key:"capitan-rodolfo",direction:"system",stage:"company_resolved",reason:"COMPANY_LINK_VERIFIED"});
+      specialist_key:"capitan-rodolfo",direction:"system",stage:"responded",reason:"COMPANY_LINK_VERIFIED"});
     return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_VERIFIED",
       response_text:"Hola"+(name?", "+name:"")+". Soy DoingLio, tu asistente de "+label+".",message_id:messageId,phone});
   }
@@ -163,6 +178,12 @@ Deno.serve(async(req:Request)=>{
     if(!allowedStations.includes(Number(job.result_metadata?.idEstacion)))
       return reply({ok:true,handled:true,allowed:false,reason:"STATION_NOT_AUTHORIZED",
         response_text:"Esta consulta corresponde a una estación que ya no tenés habilitada.",message_id:messageId,phone});
+    if(["dispatches_detail","product_stock"].includes(job.intent)){
+      const {data:installations,error:ie}=await installationsForPhone(phone);
+      if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
+      const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(Number(job.result_metadata?.idEstacion))).map(i=>String(i.database_name).toLowerCase()))];
+      if(companies.length!==1||companies[0]!==String(job.result_metadata?.database_name||"").toLowerCase())return reply({ok:true,handled:true,allowed:false,reason:"COMPANY_LINK_REQUIRED",response_text:"La vinculación de empresa cambió o no está confirmada. Volvé a pedir la consulta cuando esté vinculada.",message_id:messageId,phone});
+    }
     if(job.intent==="dispatches_detail")return reply(detailResponse(job,phone,messageId));
     if(job.intent==="product_stock")return reply(stockResponse(job,phone,messageId,/\b(?:excell?|xlsx|planilla)\b/.test(phrase)));
     const label=job.intent==="today_dispatches"?"despachos de "+String(job.result_metadata?.fecha||"la fecha solicitada"):
@@ -224,7 +245,7 @@ Deno.serve(async(req:Request)=>{
     const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
     const selected=match?Number(match[1]):stations.length===1?stations[0]:null;
     if(selected===null||!stations.includes(selected))return reply({ok:true,handled:true,allowed:false,reason:"STATION_REQUIRED",response_text:"Indicame una estación habilitada: "+stations.join(", ")+".",message_id:messageId,phone});
-    const {data:installations,error:ie}=await sb.from("doinglio_core_installations").select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+    const {data:installations,error:ie}=await installationsForPhone(phone);
     if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
     const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(selected)).map(i=>String(i.database_name)))];
     if(companies.length!==1)return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_REQUIRED",response_text:"No hay una empresa vinculada inequívocamente para esta estación.",message_id:messageId,phone});
@@ -261,7 +282,7 @@ Deno.serve(async(req:Request)=>{
     const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
     const selected=match?Number(match[1]):stations.length===1?stations[0]:null;
     if(selected===null||!stations.includes(selected))return reply({ok:true,handled:true,allowed:false,reason:"STATION_REQUIRED",response_text:"Indicame una estación habilitada: "+stations.join(", ")+".",message_id:messageId,phone});
-    const {data:installations,error:ie}=await sb.from("doinglio_core_installations").select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+    const {data:installations,error:ie}=await installationsForPhone(phone);
     if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
     const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(selected)).map(i=>String(i.database_name)))];
     if(companies.length!==1)return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_REQUIRED",response_text:"No hay una empresa vinculada inequívocamente para esta estación.",message_id:messageId,phone});
