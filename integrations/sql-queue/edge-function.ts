@@ -116,7 +116,7 @@ Deno.serve(async (req: Request) => {
           await db.from("doinglio_sql_question_queue").update({status:"failed",completed_at:new Date().toISOString(),reply_text:"Acceso no autorizado o estación no permitida."}).eq("id",job.id).eq("status","claimed");
           continue;
         }
-        return json({ok:true,job:{id:job.id,intent:job.intent,idEstacion:station,fecha:typeof job.result_metadata?.fecha==="string"?job.result_metadata.fecha:null,...(job.intent==="dispatches_detail"?{cantidad:job.result_metadata?.cantidad,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:{})}});
+        return json({ok:true,job:{id:job.id,intent:job.intent,idEstacion:station,fecha:typeof job.result_metadata?.fecha==="string"?job.result_metadata.fecha:null,...(job.intent==="dispatches_detail"?{cantidad:job.result_metadata?.cantidad,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:job.intent==="product_stock"?{producto:job.result_metadata?.producto,ubicacion:job.result_metadata?.ubicacion,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:{})}});
       }
       return json({ok:true,job:null});
     }
@@ -163,6 +163,31 @@ Deno.serve(async (req: Request) => {
           sanitized.columns=metadata.columns;
           if(saved.format==="xlsx") sanitized.rows=metadata.rows;
           sanitized.dispatches=metadata.rows.length;
+        }
+        delete sanitized.idEstacion;delete sanitized.fecha;
+      }
+      if(existing.data.intent==="product_stock"){
+        for(const k of ["producto","ubicacion","format","database_name"]) if(typeof saved[k]==="string") keep[k]=saved[k];
+        if(ok){
+          const locations=saved.ubicacion==="ambos"?["gondola","deposito"]:[saved.ubicacion];
+          if(metadata.idEstacion!==saved.idEstacion||metadata.fecha!==saved.fecha||
+             metadata.producto!==saved.producto||metadata.ubicacion!==saved.ubicacion||
+             String(metadata.database_name).toLowerCase()!==String(saved.database_name).toLowerCase()||
+             metadata.format!==saved.format||metadata.source!=="dbo.PA_ESTADISSTOCKAFECHAPORDEPOSITO"||
+             !Array.isArray(metadata.rows)||metadata.rows.length>100||
+             !Array.isArray(metadata.columns)||metadata.columns.length<3||metadata.columns.length>300||
+             !metadata.columns.includes("_Ubicacion")||!metadata.columns.includes("_Resultado")||
+             metadata.columns.some((c:any)=>typeof c!=="string"||!c||c.length>128)||new Set(metadata.columns).size!==metadata.columns.length||
+             metadata.rows.length!==metadata.row_count||
+             metadata.rows.some((row:any)=>!row||typeof row!=="object"||Array.isArray(row)||!locations.includes(row._Ubicacion)||!Number.isSafeInteger(row._Resultado)||row._Resultado<1||metadata.columns.some((c:string)=>!Object.prototype.hasOwnProperty.call(row,c)||!(row[c]===null||["string","number","boolean"].includes(typeof row[c]))))||
+             JSON.stringify(metadata.rows).length>250000){
+            const {error:failed}=await db.from("doinglio_sql_question_queue").update({status:"failed",completed_at:new Date().toISOString(),reply_text:"El resultado SQL de stock no pudo verificarse o supera el tamaño permitido.",result_metadata:keep}).eq("id",body.id).eq("status","claimed");
+            if(failed)throw new Error("STOCK_VALIDATION_FAILED");
+            return json({ok:true,id:body.id,verified:false});
+          }
+          sanitized.columns=metadata.columns;
+          sanitized.rows=metadata.rows;
+          sanitized.row_count=metadata.rows.length;
         }
         delete sanitized.idEstacion;delete sanitized.fecha;
       }
