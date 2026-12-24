@@ -82,9 +82,10 @@ Deno.serve(async(req:Request)=>{
   const phone=digits(b.phone);const messageId=String(b.message_id||"").slice(0,300);
   const original=String(b.text||"").slice(0,8000);
   // Aceptar errores frecuentes de tipeo y comillas, sin alterar el mensaje auditado.
-  const phrase=normalize(original).replace(/\bdespcho(s)?\b/g,"despacho$1").trim().replace(/^[«»“”"\x27\s]+|[«»“”"\x27\s]+$/g,"");
+  let phrase=normalize(original).replace(/\bdespcho(s)?\b/g,"despacho$1").trim().replace(/^[«»“”"\x27\s]+|[«»“”"\x27\s]+$/g,"");
   const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?|stock))?(?:\s+en\s+(?:excell?|xlsx))?[\s.!?]*$/.test(phrase.trim());
-  const stockRequested=/\b(?:stocks?|existencias?)\b/.test(phrase)||(/\b(?:gondola|deposito)\b/.test(phrase)&&/\b(?:producto|articulo|codigo|codart)\b/.test(phrase));
+  const shortStock=phrase.match(/^(?:(?:producto\s+|articulo\s+|codigo\s+)?(\d{1,10})\s+)?(?:en\s+)?(ambos|gondola|deposito|gondola\s+y\s+deposito|deposito\s+y\s+gondola)(?:\s+en\s+(excell?|xlsx|planilla))?[\s.!?]*$/);
+  const stockRequested=!!shortStock||/\b(?:stocks?|existencias?)\b/.test(phrase)||(/\b(?:gondola|deposito)\b/.test(phrase)&&/\b(?:producto|articulo|codigo|codart)\b/.test(phrase));
   const wantsCompany=!stockRequested && /\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
   const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany||stockRequested;
   if(!isCaptain)return reply({ok:true,handled:false});
@@ -99,6 +100,32 @@ Deno.serve(async(req:Request)=>{
     return reply({ok:true,handled:true,allowed:false,reason,response_text:texts[reason]||texts.not_registered,message_id:messageId,phone});
   }
   await audit({event_key:"allow:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"system",stage:"authorized",reason:"allowed"});
+  // Only an exact short reply can resume a pending stock clarification.
+  // The prior inbound message must be the one that requested the location, same phone,
+  // and less than 10 minutes old; no cross-phone or unrelated conversation state.
+  if(shortStock){
+    const since=new Date(Date.now()-600000).toISOString();
+    const {data:last,error:le}=await sb.from("doinglio_wa_message_audit")
+      .select("message_id").eq("phone_e164",phone).eq("direction","in").eq("stage","received")
+      .neq("message_id",messageId).gte("created_at",since).order("created_at",{ascending:false}).limit(1);
+    if(le)return reply({ok:false,error:"STOCK_CONTEXT_LOOKUP_FAILED"},500);
+    let context:any=null;
+    if(last?.[0]?.message_id){
+      const {data:pending,error:pe}=await sb.from("doinglio_wa_message_audit")
+        .select("metadata").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo")
+        .eq("message_id",last[0].message_id).eq("stage","responded").eq("reason","LOCATION_REQUIRED")
+        .gte("created_at",since).limit(1);
+      if(pe)return reply({ok:false,error:"STOCK_CONTEXT_LOOKUP_FAILED"},500);
+      context=pending?.[0]?.metadata;
+    }
+    const code=shortStock[1]||String(context?.producto||"");
+    if(!/^[0-9]{1,10}$/.test(code))return reply({ok:true,handled:true,allowed:true,reason:"PRODUCT_REQUIRED",response_text:"¿De qué producto? Escribí, por ejemplo, «stock 1802 en ambos».",message_id:messageId,phone});
+    const same=context&&String(context.producto)===code;
+    const date=same&&/^\d{4}-\d{2}-\d{2}$/.test(String(context.fecha||""))?" al "+context.fecha:"";
+    const station=same&&Number.isSafeInteger(context.station)&&context.station>0?" estacion "+context.station:"";
+    const excel=shortStock[3]||same&&context.format==="xlsx";
+    phrase="stock producto "+code+" en "+shortStock[2]+date+station+(excel?" en excel":"");
+  }
   if(wantsCompany){
     const {data:access,error:ae}=await sb.from("doinglio_phone_access")
       .select("display_name,station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
@@ -132,7 +159,7 @@ Deno.serve(async(req:Request)=>{
     if(je)return reply({ok:false,error:"RESULT_LOOKUP_FAILED"},500);
     const job=jobs?.[0];
     if(!job)return reply({ok:true,handled:true,allowed:true,reason:"NO_RECENT_SQL_JOB",
-      response_text:"No encuentro una consulta reciente. Pedime, por ejemplo, «despachos del 27/09/2026».",message_id:messageId,phone});
+      response_text:"No encuentro una consulta SQL reciente. Pedime, por ejemplo, «stock 1802 en ambos» o «despachos del 23/12/2026».",message_id:messageId,phone});
     if(!allowedStations.includes(Number(job.result_metadata?.idEstacion)))
       return reply({ok:true,handled:true,allowed:false,reason:"STATION_NOT_AUTHORIZED",
         response_text:"Esta consulta corresponde a una estación que ya no tenés habilitada.",message_id:messageId,phone});
@@ -184,7 +211,11 @@ Deno.serve(async(req:Request)=>{
       return reply({ok:true,handled:true,allowed:true,reason:"PRODUCT_REQUIRED",response_text:"Indicame el código numérico del artículo, por ejemplo «stock producto 2902 en góndola al 23/12/2026».",message_id:messageId,phone});
     const wantsG=/\bgondolas?\b/.test(phrase),wantsD=/\bdepositos?\b/.test(phrase);
     const ubicacion=(wantsG&&wantsD)||/\bambos\b/.test(phrase)?"ambos":wantsG?"gondola":wantsD?"deposito":"";
-    if(!ubicacion)return reply({ok:true,handled:true,allowed:true,reason:"LOCATION_REQUIRED",response_text:"¿Querés stock del producto "+producto+" en góndola, depósito o ambos? Repetí el código y la ubicación.",message_id:messageId,phone});
+    if(!ubicacion){
+      const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
+      await audit({event_key:"stock:location:"+messageId,phone_e164:phone,message_id:messageId,specialist_key:"capitan-rodolfo",direction:"system",stage:"responded",reason:"LOCATION_REQUIRED",metadata:{producto,fecha:requestedDate||nowArg,format:/\b(?:excell?|xlsx|planilla)\b/.test(phrase)?"xlsx":"text",station:match?Number(match[1]):null}});
+      return reply({ok:true,handled:true,allowed:true,reason:"LOCATION_REQUIRED",response_text:"¿Querés stock del producto "+producto+" en góndola, depósito o ambos? Respondé solo la ubicación.",message_id:messageId,phone});
+    }
     const fecha=requestedDate||nowArg;
     const format=/\b(?:excell?|xlsx|planilla)\b/.test(phrase)?"xlsx":"text";
     const {data:access,error:ae}=await sb.from("doinglio_phone_access").select("station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();

@@ -7,13 +7,16 @@ const columns=Object.keys(row);
 const phone="5493410000000", id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const saved={idEstacion:1,fecha:"2026-12-23",producto:"2902",ubicacion:"gondola",database_name:"SiSRL",format:"xlsx",source:"whatsapp"};
 function boot(file,opts={}){
- let handler,inserted,updated;
+ let handler,inserted,updated;const audits=[];
  const state={
   env:{SUPABASE_URL:"https://test.invalid",SUPABASE_SERVICE_ROLE_KEY:"fake-service",DOINGLIO_SQL_N8N_TOKEN:"n8n-secret",DOINGLIO_SQL_WORKER_TOKEN:"worker-secret"},
-  rpc: async(name)=>({data:name==="doinglio_gateway_secret"?"gw-secret":name==="doinglio_sql_claim_next"?[{id,intent:"product_stock",phone_e164:phone,result_metadata:saved}]:[{allowed:true,reason:"allowed"}],error:null}),
+  rpc: async(name)=>({data:name==="doinglio_gateway_secret"?"gw-secret":name==="doinglio_sql_claim_next"?[{id,intent:"product_stock",phone_e164:phone,result_metadata:saved}]:[{allowed:opts.allowed!==false,reason:opts.allowed===false?"disabled":"allowed"}],error:null}),
   query(table){
-   let action="select",values,filters={};
-   const finish=()=>{if(table==="doinglio_wa_message_audit")return {data:null,error:null};
+   let action="select",values,filters={},excluded={},minimum={};
+   const finish=()=>{if(table==="doinglio_wa_message_audit"){
+     if(action==="upsert"){audits.push({...values,created_at:new Date().toISOString()});return {data:null,error:null}}
+     return {data:audits.filter(a=>Object.entries(filters).every(([k,v])=>a[k]===v)&&Object.entries(excluded).every(([k,v])=>a[k]!==v)&&Object.entries(minimum).every(([k,v])=>a[k]>=v)).reverse().slice(0,1),error:null};
+    }
     if(table==="doinglio_phone_access")return {data:{enabled:true,payment_exempt:true,station_ids:[1]},error:null};
     if(table==="doinglio_core_installations")return {data:[{database_name:"SiSRL",station_ids:[1]}],error:null};
     if(table==="doinglio_sql_question_queue"){
@@ -24,7 +27,7 @@ function boot(file,opts={}){
     }
     throw new Error(table);
    };
-   const chain={select(){return chain},eq(k,v){filters[k]=v;return chain},contains(){return chain},gte(){return chain},order(){return chain},limit(){return chain},upsert(v){action="upsert";values=v;return chain},update(v){action="update";values=v;return chain},maybeSingle(){return Promise.resolve(finish())},then(resolve,reject){return Promise.resolve(finish()).then(resolve,reject)}};
+   const chain={select(){return chain},eq(k,v){filters[k]=v;return chain},neq(k,v){excluded[k]=v;return chain},contains(){return chain},gte(k,v){minimum[k]=v;return chain},order(){return chain},limit(){return chain},upsert(v){action="upsert";values=v;return chain},update(v){action="update";values=v;return chain},maybeSingle(){return Promise.resolve(finish())},then(resolve,reject){return Promise.resolve(finish()).then(resolve,reject)}};
    return chain;
   }
  };
@@ -63,4 +66,27 @@ test("cola: rechaza resultado de otro producto, fecha, ubicación, estación o f
  for(const bad of [{producto:"9999"},{fecha:"2026-12-22"},{ubicacion:"deposito"},{idEstacion:2},{source:"otra"},{rows:[{...row,_Ubicacion:"deposito"}]}]){
  const x=boot("edge-function.ts");const out=await x.call({action:"complete",id,ok:true,reply_text:"OK",summary:{...saved,source:"dbo.PA_ESTADISSTOCKAFECHAPORDEPOSITO",rows:[row],columns,row_count:1,...bad}});assert.equal(out.verified,false);assert.equal(x.updated.status,"failed");
  }
+});
+
+test("stock: «Ambos» conserva el artículo, fecha y Excel de la pregunta anterior",async()=>{
+ const x=boot("wa-gateway.ts");const first=await x.call({phone,message_id:"first",text:"dame stock del 1802 al 22/12/2026 en Excel"});
+ assert.equal(first.reason,"LOCATION_REQUIRED");assert.equal(x.inserted,undefined);
+ const out=await x.call({phone,message_id:"follow",text:"Ambos"});assert.equal(out.reason,"SQL_RESULT_XLSX");
+ assert.deepEqual(x.inserted.result_metadata,{...saved,producto:"1802",fecha:"2026-12-22",ubicacion:"ambos"});
+});
+test("stock: «1802 ambos» funciona también sin contexto",async()=>{
+ const x=boot("wa-gateway.ts");const out=await x.call({phone,message_id:"short",text:"1802 ambos"});
+ assert.equal(out.reason,"SQL_RESULT");assert.equal(x.inserted.result_metadata.producto,"1802");assert.equal(x.inserted.result_metadata.ubicacion,"ambos");
+});
+test("stock: «Ambos» sin contexto, de otro teléfono o después de otra pregunta no ejecuta SQL",async()=>{
+ const x=boot("wa-gateway.ts");
+ assert.equal((await x.call({phone,message_id:"bare",text:"Ambos"})).reason,"PRODUCT_REQUIRED");
+ await x.call({phone,message_id:"pending",text:"stock 1802 al 23/12/2026"});
+ assert.equal((await x.call({phone:"5493410000001",message_id:"other",text:"Ambos"})).reason,"PRODUCT_REQUIRED");
+ await x.call({phone,message_id:"unrelated",text:"empresa"});
+ assert.equal((await x.call({phone,message_id:"late",text:"Ambos"})).reason,"PRODUCT_REQUIRED");
+ assert.equal(x.inserted,undefined);
+});
+test("stock: acceso denegado no recupera ni ejecuta una continuación",async()=>{
+ const x=boot("wa-gateway.ts",{allowed:false});const out=await x.call({phone,message_id:"denied",text:"1802 ambos"});assert.equal(out.allowed,false);assert.equal(x.inserted,undefined);
 });
