@@ -116,7 +116,7 @@ Deno.serve(async (req: Request) => {
           await db.from("doinglio_sql_question_queue").update({status:"failed",completed_at:new Date().toISOString(),reply_text:"Acceso no autorizado o estación no permitida."}).eq("id",job.id).eq("status","claimed");
           continue;
         }
-        return json({ok:true,job:{id:job.id,intent:job.intent,idEstacion:station,fecha:typeof job.result_metadata?.fecha==="string"?job.result_metadata.fecha:null,...(job.intent==="dispatches_detail"?{cantidad:job.result_metadata?.cantidad,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:job.intent==="product_stock"?{producto:job.result_metadata?.producto,ubicacion:job.result_metadata?.ubicacion,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:{})}});
+        return json({ok:true,job:{id:job.id,intent:job.intent,idEstacion:station,fecha:typeof job.result_metadata?.fecha==="string"?job.result_metadata.fecha:null,...(job.intent==="dispatches_detail"?{cantidad:job.result_metadata?.cantidad,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:job.intent==="product_stock"?{producto:job.result_metadata?.producto,ubicacion:job.result_metadata?.ubicacion,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:job.intent==="collection_report"?{fechaDesde:job.result_metadata?.fechaDesde,fechaHasta:job.result_metadata?.fechaHasta,turnoDesde:job.result_metadata?.turnoDesde,turnoHasta:job.result_metadata?.turnoHasta,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:{})}});
       }
       return json({ok:true,job:null});
     }
@@ -163,6 +163,38 @@ Deno.serve(async (req: Request) => {
           sanitized.columns=metadata.columns;
           if(saved.format==="xlsx") sanitized.rows=metadata.rows;
           sanitized.dispatches=metadata.rows.length;
+        }
+        delete sanitized.idEstacion;delete sanitized.fecha;
+      }
+      if(existing.data.intent==="collection_report"){
+        for(const k of ["fechaDesde","fechaHasta","turnoDesde","turnoHasta","format","database_name"])if(typeof saved[k]==="string"||typeof saved[k]==="number")keep[k]=saved[k];
+        if(ok){
+          const columns=["Fecha","Turno","DeclaraEfe","DeclaraChe","DeclaraDol","DeclaraTar","Vales","ContraVale","TotalMV"];
+          const normalizedDate=(value:any)=>{
+            if(typeof value!=="string")return "";
+            const iso=value.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[ T])/);
+            if(iso)return iso[1]+"-"+iso[2]+"-"+iso[3];
+            const dmy=value.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})(?:$|[ T])/);
+            return dmy?dmy[3]+"-"+dmy[2].padStart(2,"0")+"-"+dmy[1].padStart(2,"0"):"";
+          };
+          if(saved.idEstacion!==1||metadata.idEstacion!==1||metadata.fechaDesde!==saved.fechaDesde||metadata.fechaHasta!==saved.fechaHasta||
+             metadata.turnoDesde!==saved.turnoDesde||metadata.turnoHasta!==saved.turnoHasta||
+             String(metadata.database_name).toLowerCase()!==String(saved.database_name).toLowerCase()||
+             metadata.format!==saved.format||metadata.source!=="dbo.SalCaj+MP_OrdenPago+YPF_PaymentIntention"||
+             !Array.isArray(metadata.rows)||metadata.rows.length>1000||metadata.rows.length!==metadata.row_count||
+             !Array.isArray(metadata.columns)||JSON.stringify(metadata.columns)!==JSON.stringify(columns)||
+             metadata.rows.some((row:any)=>{
+               if(!row||typeof row!=="object"||Array.isArray(row)||columns.some(c=>!Object.prototype.hasOwnProperty.call(row,c)||!(row[c]===null||["string","number","boolean"].includes(typeof row[c]))))return true;
+               const date=normalizedDate(row.Fecha),turn=Number(row.Turno);
+               return !date||date<saved.fechaDesde||date>saved.fechaHasta||row.Turno===null||row.Turno===""||!Number.isSafeInteger(turn)||turn<saved.turnoDesde||turn>saved.turnoHasta;
+             })||JSON.stringify(metadata.rows).length>250000){
+            const {error:failed}=await db.from("doinglio_sql_question_queue").update({status:"failed",completed_at:new Date().toISOString(),reply_text:"El resultado SQL de recaudación no pudo verificarse o supera el tamaño permitido.",result_metadata:keep}).eq("id",body.id).eq("status","claimed");
+            if(failed)throw new Error("COMPLETE_FAILED");
+            return json({ok:true,verified:false});
+          }
+          sanitized.columns=metadata.columns;
+          sanitized.rows=metadata.rows;
+          sanitized.row_count=metadata.rows.length;
         }
         delete sanitized.idEstacion;delete sanitized.fecha;
       }
