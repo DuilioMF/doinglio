@@ -82,6 +82,58 @@ Deno.serve(async (req: Request) => {
       return json({ok:true,linked:true,specialist_key:"capitan-rodolfo",
         installation_id:installationId,station_ids:stations});
     }
+    if (action === "installation_phone_directory") {
+      // La clave del worker por sí sola no concede acceso al directorio.
+      // El enrolamiento inicial requiere la identidad exacta del vínculo local existente.
+      if (!isWorker) return fail("WORKER_REQUIRED",403);
+      const id=String(body.installation_id||""), phone=String(body.phone||""), database=String(body.database_name||"").trim();
+      const proof=String(body.read_key||"");
+      const stations=Array.isArray(body.station_ids)?[...new Set(body.station_ids.map(Number))].sort((a,b)=>a-b):[];
+      if(!validUuid(id)||!/^\d{9,15}$/.test(phone)||!database||database.length>120||!/^[0-9a-f]{64}$/.test(proof)||
+         !stations.length||stations.length>64||stations.some(s=>!Number.isSafeInteger(s)||s<1||s>2147483647))return fail("INVALID_DIRECTORY_REQUEST",400);
+      // Exact installation ownership and active SQL database; station IDs alone are not unique.
+      const {data:installation,error:ie}=await db.from("doinglio_core_installations")
+        .select("installation_id,admin_phone_e164,database_name,station_ids,phone_read_key_hash")
+        .eq("installation_id",id).eq("specialist_key","capitan-rodolfo").maybeSingle();
+      if(ie)return fail("INSTALLATION_LOOKUP_FAILED",500);
+      if(!installation||installation.admin_phone_e164!==phone||String(installation.database_name).toLowerCase()!==database.toLowerCase()||
+         !Array.isArray(installation.station_ids)||!stations.every(s=>installation.station_ids.map(Number).includes(s)))
+        return fail("INSTALLATION_NOT_AUTHORIZED",403);
+      const {data:admin,error:ae}=await db.from("doinglio_phone_access").select("phone_e164,enabled,payment_exempt,paid_until,station_ids,access_role")
+        .eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+      if(ae)return fail("ACCESS_LOOKUP_FAILED",500);
+      if(!["admin","owner"].includes(String(admin?.access_role))||!stations.every(s=>hasAccess(admin,s)))return fail("ADMIN_NOT_AUTHORIZED",403);
+      const bytes=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(proof)));
+      const hash=Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("");
+      if(installation.phone_read_key_hash){
+        if(!(await equals(String(installation.phone_read_key_hash),hash)))return fail("INSTALLATION_KEY_MISMATCH",403);
+      }else{
+        // One time enrolment; no permission, station or phone changes.
+        const {data:enrolled,error:ee}=await db.from("doinglio_core_installations").update({phone_read_key_hash:hash})
+          .eq("installation_id",id).eq("specialist_key","capitan-rodolfo").eq("admin_phone_e164",phone)
+          .eq("database_name",installation.database_name).is("phone_read_key_hash",null).select("installation_id").maybeSingle();
+        if(ee||!enrolled)return fail("INSTALLATION_KEY_ENROLLMENT_FAILED",409);
+      }
+      const {data:bindings,error:be}=await db.from("doinglio_phone_installation_access")
+        .select("phone_e164,database_name").eq("installation_id",id).eq("specialist_key","capitan-rodolfo").limit(201);
+      if(be)return fail("DIRECTORY_LOOKUP_FAILED",500);
+      if((bindings||[]).length>200)return fail("DIRECTORY_LIMIT",422);
+      const bound=[...new Set((bindings||[]).filter(b=>String(b.database_name).toLowerCase()===database.toLowerCase()&&/^\d{9,15}$/.test(String(b.phone_e164))&&b.phone_e164!==phone).map(b=>String(b.phone_e164)))];
+      let subscribers:any[]=[];
+      if(bound.length){
+        const {data:rows,error:re}=await db.from("doinglio_phone_access")
+          .select("phone_e164,enabled,payment_exempt,paid_until,station_ids,access_role").eq("specialist_key","capitan-rodolfo").in("phone_e164",bound);
+        if(re)return fail("DIRECTORY_LOOKUP_FAILED",500);
+        subscribers=(rows||[]).filter(row=>bound.includes(String(row.phone_e164)));
+      }
+      const directory=[admin,...subscribers].flatMap(row=>{
+        const ids=stations.filter(s=>Array.isArray(row.station_ids)&&row.station_ids.map(Number).includes(s));
+        if(!ids.length)return [];
+        return [{phone:String(row.phone_e164),role:String(row.access_role),station_ids:ids,
+          status:row.enabled!==true?"disabled":ids.every(s=>hasAccess(row,s))?"active":"expired"}];
+      });
+      return json({ok:true,database_name:installation.database_name,station_ids:stations,phones:directory});
+    }
     if (action === "enqueue") {
       if (!isN8n) return fail("FORBIDDEN",403);
       const phone = String(body.phone || "").replace(/[^0-9]/g, "");
