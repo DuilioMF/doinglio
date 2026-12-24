@@ -100,7 +100,7 @@ Deno.serve(async(req:Request)=>{
   // Aceptar errores frecuentes de tipeo y comillas, sin alterar el mensaje auditado.
   let phrase=normalize(original).replace(/\bdespcho(s)?\b/g,"despacho$1").trim().replace(/^[«»“”"\x27\s]+|[«»“”"\x27\s]+$/g,"");
   const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?|stock))?(?:\s+en\s+(?:excell?|xlsx))?[\s.!?]*$/.test(phrase.trim());
-  const shortStock=phrase.match(/^(?:(?:producto\s+|articulo\s+|codigo\s+)?(\d{1,10})\s+)?(?:en\s+)?(ambos|gondola|deposito|gondola\s+y\s+deposito|deposito\s+y\s+gondola)(?:\s+en\s+(excell?|xlsx|planilla))?[\s.!?]*$/);
+  const shortStock=phrase.match(/^(?:(?:producto\s+|articulo\s+|codigo\s+)?(\d{1,10})\s+)?(?:en\s+)?(ambos|gondola|deposito|gondola\s+y\s+deposito|deposito\s+y\s+gondola)(?:\s+en\s+(excell?|xlsx|planilla|texto|resumen))?[\s.!?]*$/);
   const stockRequested=!!shortStock||/\b(?:stocks?|existencias?)\b/.test(phrase)||(/\b(?:gondola|deposito)\b/.test(phrase)&&/\b(?:producto|articulo|codigo|codart)\b/.test(phrase));
   const wantsCompany=!stockRequested && /\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
   const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany||stockRequested;
@@ -139,8 +139,8 @@ Deno.serve(async(req:Request)=>{
     const same=context&&String(context.producto)===code;
     const date=same&&/^\d{4}-\d{2}-\d{2}$/.test(String(context.fecha||""))?" al "+context.fecha:"";
     const station=same&&Number.isSafeInteger(context.station)&&context.station>0?" estacion "+context.station:"";
-    const excel=shortStock[3]||same&&context.format==="xlsx";
-    phrase="stock producto "+code+" en "+shortStock[2]+date+station+(excel?" en excel":"");
+    const asText=shortStock[3]?/^(?:texto|resumen)$/.test(shortStock[3]):same&&context.format==="text";
+    phrase="stock producto "+code+" en "+shortStock[2]+date+station+(asText?" en texto":" en excel");
   }
   if(wantsCompany){
     const {data:access,error:ae}=await sb.from("doinglio_phone_access")
@@ -234,11 +234,11 @@ Deno.serve(async(req:Request)=>{
     const ubicacion=(wantsG&&wantsD)||/\bambos\b/.test(phrase)?"ambos":wantsG?"gondola":wantsD?"deposito":"";
     if(!ubicacion){
       const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
-      await audit({event_key:"stock:location:"+messageId,phone_e164:phone,message_id:messageId,specialist_key:"capitan-rodolfo",direction:"system",stage:"responded",reason:"LOCATION_REQUIRED",metadata:{producto,fecha:requestedDate||nowArg,format:/\b(?:excell?|xlsx|planilla)\b/.test(phrase)?"xlsx":"text",station:match?Number(match[1]):null}});
+      await audit({event_key:"stock:location:"+messageId,phone_e164:phone,message_id:messageId,specialist_key:"capitan-rodolfo",direction:"system",stage:"responded",reason:"LOCATION_REQUIRED",metadata:{producto,fecha:requestedDate||nowArg,format:/\b(?:texto|resumen)\b/.test(phrase)?"text":"xlsx",station:match?Number(match[1]):null}});
       return reply({ok:true,handled:true,allowed:true,reason:"LOCATION_REQUIRED",response_text:"¿Querés stock del producto "+producto+" en góndola, depósito o ambos? Respondé solo la ubicación.",message_id:messageId,phone});
     }
     const fecha=requestedDate||nowArg;
-    const format=/\b(?:excell?|xlsx|planilla)\b/.test(phrase)?"xlsx":"text";
+    const format=/\b(?:texto|resumen)\b/.test(phrase)?"text":"xlsx";
     const {data:access,error:ae}=await sb.from("doinglio_phone_access").select("station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
     if(ae)return reply({ok:false,error:"STATION_ACCESS_LOOKUP_FAILED"},500);
     const stations=Array.isArray(access?.station_ids)?access.station_ids.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0):[];
