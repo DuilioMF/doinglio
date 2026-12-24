@@ -11,7 +11,7 @@ not_registered:"Tu número no está dado de alta para hablar con Capitán Rodolf
 disabled:"Tu acceso a Capitán Rodolfo está suspendido. Contactá al administrador de DoingLio para solicitar la reactivación.",
 payment_expired:"Tu suscripción a Capitán Rodolfo está vencida. Regularizá el pago con el administrador de DoingLio para continuar.",
 unavailable:"Capitán Rodolfo recibió tu consulta, pero su conector SQL local todavía no está vinculado a WhatsApp. Tu pregunta quedó pendiente; no voy a inventar datos de la estación.",
-not_supported:"Tu consulta llegó a Capitán Rodolfo, pero todavía no tengo una operación SQL autorizada para esa pregunta. Hoy podés pedirme los tanques o el último despacho de una estación habilitada. Registré tu pregunta para ampliar las funciones, sin inventar datos."
+not_supported:"Tu consulta llegó a Capitán Rodolfo, pero todavía no tengo una operación SQL autorizada para esa pregunta. Podés consultar tanques, surtidores, despachos, stock (góndola, depósito o ambos) y recaudación por fecha y turnos. Stock, despachos por fecha y recaudación se entregan en Excel. Registré tu pregunta para ampliar las funciones, sin inventar datos."
 };
 async function audit(entry:any){
   const {error}=await sb.from("doinglio_wa_message_audit").upsert(entry,{onConflict:"event_key",ignoreDuplicates:true});
@@ -57,6 +57,18 @@ function stockResponse(job:any,phone:string,messageId:string,forceExcel=false){
   const caption="Stock producto "+String(m.producto)+" al "+String(m.fecha)+" ("+String(m.ubicacion)+"). "+m.rows.length+" registros SQL.";
   return {...base,reason:"SQL_RESULT_XLSX",response_text:caption,attachment:{type:"xlsx",file_name:"Stock_"+String(m.producto)+"_"+String(m.fecha)+"_"+String(m.ubicacion)+".xlsx",sheet_name:"Stock",columns:m.columns,rows:m.rows}};
 }
+function collectionResponse(job:any,phone:string,messageId:string,forceExcel=false){
+  const m=job.result_metadata||{};
+  const base={ok:true,handled:true,allowed:true,message_id:messageId,phone};
+  if(job.status==="failed")return {...base,reason:"SQL_WORKER_FAILED",response_text:job.reply_text==="Operación no permitida."?"Actualizá Capitán Rodolfo a C102 desde Núcleo → Datos para consultar recaudación.":String(job.reply_text||"La consulta SQL de recaudación falló.")};
+  if(job.status!=="answered")return {...base,reason:"SQL_PROCESSING",response_text:"La recaudación sigue en proceso. Escribí «resultado» en unos segundos."};
+  const responseText=String(job.reply_text||"Consulta de recaudación finalizada.");
+  if(!forceExcel&&m.format!=="xlsx")return {...base,reason:"SQL_RESULT",response_text:responseText};
+  if(!Array.isArray(m.rows)||!Array.isArray(m.columns)||m.source!=="dbo.SalCaj+MP_OrdenPago+YPF_PaymentIntention")return {...base,reason:"SQL_RESULT_INVALID",response_text:"SQL no devolvió los datos completos para Excel."};
+  if(!m.rows.length)return {...base,reason:"SQL_RESULT",response_text:responseText+" No hay registros para exportar."};
+  const caption="Recaudación del "+m.fechaDesde+" al "+m.fechaHasta+", turnos "+m.turnoDesde+" a "+m.turnoHasta+". "+m.rows.length+" registros SQL.";
+  return {...base,reason:"SQL_RESULT_XLSX",response_text:caption,attachment:{type:"xlsx",file_name:"Recaudacion_"+m.fechaDesde+"_"+m.fechaHasta+"_turnos_"+m.turnoDesde+"_"+m.turnoHasta+".xlsx",sheet_name:"Recaudacion",columns:m.columns,rows:m.rows}};
+}
 Deno.serve(async(req:Request)=>{
   if(req.method!=="POST")return reply({ok:false,error:"METHOD_NOT_ALLOWED"},405);
   const token=req.headers.get("x-doinglio-gateway-key")||"";
@@ -99,11 +111,12 @@ Deno.serve(async(req:Request)=>{
   const original=String(b.text||"").slice(0,8000);
   // Aceptar errores frecuentes de tipeo y comillas, sin alterar el mensaje auditado.
   let phrase=normalize(original).replace(/\bdespcho(s)?\b/g,"despacho$1").trim().replace(/^[«»“”"\x27\s]+|[«»“”"\x27\s]+$/g,"");
-  const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?|stock))?(?:\s+en\s+(?:excell?|xlsx))?[\s.!?]*$/.test(phrase.trim());
+  const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?|stock|recaudacion))?(?:\s+en\s+(?:excell?|xlsx))?[\s.!?]*$/.test(phrase.trim());
   const shortStock=phrase.match(/^(?:(?:producto\s+|articulo\s+|codigo\s+)?(\d{1,10})\s+)?(?:en\s+)?(ambos|gondola|deposito|gondola\s+y\s+deposito|deposito\s+y\s+gondola)(?:\s+en\s+(excell?|xlsx|planilla|texto|resumen))?[\s.!?]*$/);
   const stockRequested=!!shortStock||/\b(?:stocks?|existencias?)\b/.test(phrase)||(/\b(?:gondola|deposito)\b/.test(phrase)&&/\b(?:producto|articulo|codigo|codart)\b/.test(phrase));
-  const wantsCompany=!stockRequested && /\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
-  const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany||stockRequested;
+  const collectionRequested=/\brecaudacion(?:es)?\b/.test(phrase);
+  const wantsCompany=!stockRequested && !collectionRequested && /\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
+  const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany||stockRequested||collectionRequested;
   if(!isCaptain)return reply({ok:true,handled:false});
   if(!/^\d{9,15}$/.test(phone)||!messageId)return reply({ok:false,error:"MISSING_PHONE_OR_MESSAGE_ID"},400);
   await audit({event_key:"rx:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"in",stage:"received",content_text:original,metadata:{type:String(b.message_type||"unknown").slice(0,40)}});
@@ -178,13 +191,14 @@ Deno.serve(async(req:Request)=>{
     if(!allowedStations.includes(Number(job.result_metadata?.idEstacion)))
       return reply({ok:true,handled:true,allowed:false,reason:"STATION_NOT_AUTHORIZED",
         response_text:"Esta consulta corresponde a una estación que ya no tenés habilitada.",message_id:messageId,phone});
-    if(["dispatches_detail","product_stock"].includes(job.intent)){
+    if(["dispatches_detail","product_stock","collection_report"].includes(job.intent)){
       const {data:installations,error:ie}=await installationsForPhone(phone);
       if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
       const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(Number(job.result_metadata?.idEstacion))).map(i=>String(i.database_name).toLowerCase()))];
       if(companies.length!==1||companies[0]!==String(job.result_metadata?.database_name||"").toLowerCase())return reply({ok:true,handled:true,allowed:false,reason:"COMPANY_LINK_REQUIRED",response_text:"La vinculación de empresa cambió o no está confirmada. Volvé a pedir la consulta cuando esté vinculada.",message_id:messageId,phone});
     }
     if(job.intent==="dispatches_detail")return reply(detailResponse(job,phone,messageId));
+    if(job.intent==="collection_report")return reply(collectionResponse(job,phone,messageId,/\b(?:excell?|xlsx|planilla)\b/.test(phrase)));
     if(job.intent==="product_stock")return reply(stockResponse(job,phone,messageId,/\b(?:excell?|xlsx|planilla)\b/.test(phrase)));
     const label=job.intent==="today_dispatches"?"despachos de "+String(job.result_metadata?.fecha||"la fecha solicitada"):
       job.intent==="latest_dispatch"?"último despacho":"circuito de la estación";
@@ -206,6 +220,45 @@ Deno.serve(async(req:Request)=>{
   const dispatchRequested=/\b(?:despachos?|cargas?)\b/.test(phrase);
   const nowArg=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Argentina/Buenos_Aires",
     year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+  if(collectionRequested){
+    const failRequest=(reason:string,response_text:string,allowed=true)=>reply({ok:true,handled:true,allowed,reason,response_text,message_id:messageId,phone});
+    const shiftMatch=phrase.match(/\bturnos?\s*(?:(?:del?|desde)\s+)?(\d{1,3})(?:\s*(?:al?|hasta|y|-)\s*(\d{1,3}))?\b/);
+    if(/\bturnos?\s+(?:del?|desde)?\s*\d/.test(phrase)&&!shiftMatch)return failRequest("INVALID_SHIFT","Indicá un turno de 00 a 99 o un rango, por ejemplo «turnos 1 a 3».");
+    const turnoDesde=shiftMatch?Number(shiftMatch[1]):0,turnoHasta=shiftMatch?Number(shiftMatch[2]||shiftMatch[1]):99;
+    if(turnoDesde<0||turnoHasta>99||turnoDesde>turnoHasta)return failRequest("INVALID_SHIFT","Los turnos deben estar entre 00 y 99, en orden ascendente.");
+    const datePhrase=shiftMatch?phrase.replace(shiftMatch[0]," "):phrase;
+    const matches=[...datePhrase.matchAll(/\b(?:(20\d{2})-(\d{1,2})-(\d{1,2})|(\d{1,2})[\/-](\d{1,2})(?:[\/-](20\d{2}))?)\b/g)];
+    const dates=matches.map(d=>d[1]?[d[1],d[2].padStart(2,"0"),d[3].padStart(2,"0")].join("-"):[d[6]||nowArg.slice(0,4),d[5].padStart(2,"0"),d[4].padStart(2,"0")].join("-"));
+    if(dates.length>2||dates.some(x=>{const d=new Date(x+"T12:00:00Z");return !Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==x;}))return failRequest("INVALID_DATE","La fecha no es válida. Ejemplo: «recaudación del 23/12/2026».");
+    if(!dates.length&&(/\b(?:mes|semana|periodo|desde|hasta|entre)\b/.test(datePhrase)||/\d{1,2}[\/-]\d/.test(datePhrase)))return failRequest("DATE_REQUIRED","Indicá la fecha o dos fechas, por ejemplo «recaudación del 01/12/2026 al 23/12/2026».");
+    if(dates.length===1&&/\b(?:desde|hasta|entre)\b/.test(datePhrase))return failRequest("DATE_REQUIRED","Indicá las dos fechas del período.");
+    const yesterday=new Date(nowArg+"T12:00:00Z");yesterday.setUTCDate(yesterday.getUTCDate()-1);
+    const fechaDesde=dates[0]||(/\bayer\b/.test(datePhrase)?yesterday.toISOString().slice(0,10):nowArg),fechaHasta=dates[1]||fechaDesde;
+    if(fechaDesde>fechaHasta||(Date.parse(fechaHasta)-Date.parse(fechaDesde))/86400000>30)return failRequest("INVALID_DATE","El rango debe estar en orden ascendente y abarcar hasta 31 días.");
+    const station=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
+    if(station&&Number(station[1])!==1)return failRequest("STATION_REQUIRED","Por ahora la recaudación está habilitada solamente para la estación 1.",false);
+    const {data:access,error:ae}=await sb.from("doinglio_phone_access").select("station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+    if(ae)return reply({ok:false,error:"STATION_ACCESS_LOOKUP_FAILED"},500);
+    if(!Array.isArray(access?.station_ids)||!access.station_ids.map(Number).includes(1))return failRequest("STATION_REQUIRED","No tenés autorización para la estación 1.",false);
+    const {data:installations,error:ie}=await installationsForPhone(phone);
+    if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
+    const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(1)).map(i=>String(i.database_name)))];
+    if(companies.length!==1)return failRequest("COMPANY_LINK_REQUIRED","No hay una empresa vinculada inequívocamente para la estación 1.",false);
+    const format=/\b(?:texto|resumen)\b/.test(phrase)?"text":"xlsx";
+    const metadata={idEstacion:1,fechaDesde,fechaHasta,turnoDesde,turnoHasta,database_name:companies[0],format,source:"whatsapp"};
+    const {error:qerr}=await sb.from("doinglio_sql_question_queue").upsert({wa_message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",question:original,intent:"collection_report",result_metadata:metadata},{onConflict:"wa_message_id,specialist_key",ignoreDuplicates:true});
+    if(qerr)return reply({ok:false,error:"QUEUE_FAILED"},500);
+    await audit({event_key:"queue:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"system",stage:"enqueued",reason:"collection_report"});
+    const deadline=Date.now()+23500;
+    do {
+      const {data:job,error:je}=await sb.from("doinglio_sql_question_queue").select("status,intent,reply_text,result_metadata").eq("wa_message_id",messageId).eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+      if(je)return reply({ok:false,error:"RESULT_LOOKUP_FAILED"},500);
+      if(job?.intent==="collection_report"&&["answered","failed"].includes(job.status))return reply(collectionResponse(job,phone,messageId));
+      if(Date.now()>=deadline)break;
+      await new Promise(resolve=>setTimeout(resolve,1500));
+    }while(Date.now()<deadline);
+    return failRequest("SQL_PROCESSING","La consulta de recaudación sigue en proceso. Escribí «resultado» en unos segundos.");
+  }
   const explicitISO=phrase.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
   const localDMY=phrase.match(/\b(\d{1,2})[\/-](\d{1,2})(?:[\/-](20\d{2}))?\b/);
   let requestedDate:string|null=null;
