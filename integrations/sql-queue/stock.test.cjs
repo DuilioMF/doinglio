@@ -41,13 +41,13 @@ function boot(file,opts={}){
  return {call,get inserted(){return inserted},get updated(){return updated}};
 }
 
-test("stock: código, fechas y ubicaciones, Excel opcional",async()=>{
+test("stock: código, fechas y ubicaciones, Excel predeterminado",async()=>{
  for(const [text,ubicacion,format,fecha] of [
  ["stock producto 2902 en góndola al 23/12/2026 en Excel","gondola","xlsx","2026-12-23"],
- ["stock artículo 2902 en depósito al 23-12-2026","deposito","text","2026-12-23"],
+ ["stock artículo 2902 en depósito al 23-12-2026 en texto","deposito","text","2026-12-23"],
  ["stock 2902 depósito y góndola al 2026-12-23 en excel","ambos","xlsx","2026-12-23"],
- ["stock 2902 en ambos al 23/12/2026","ambos","text","2026-12-23"],
- ["stock 2902 en depósito hoy","deposito","text",new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Argentina/Buenos_Aires",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date())]
+ ["stock 2902 en ambos al 23/12/2026","ambos","xlsx","2026-12-23"],
+ ["stock 2902 en depósito hoy","deposito","xlsx",new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Argentina/Buenos_Aires",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date())]
  ]){
  const x=boot("wa-gateway.ts");const out=await x.call({phone,message_id:"stock-test",text});
  assert.deepEqual(x.inserted.result_metadata,{...saved,ubicacion,format,fecha});
@@ -80,7 +80,7 @@ test("stock: «Ambos» conserva el artículo, fecha y Excel de la pregunta anter
 });
 test("stock: «1802 ambos» funciona también sin contexto",async()=>{
  const x=boot("wa-gateway.ts");const out=await x.call({phone,message_id:"short",text:"1802 ambos"});
- assert.equal(out.reason,"SQL_RESULT");assert.equal(x.inserted.result_metadata.producto,"1802");assert.equal(x.inserted.result_metadata.ubicacion,"ambos");
+ assert.equal(out.reason,"SQL_RESULT_XLSX");assert.equal(x.inserted.result_metadata.producto,"1802");assert.equal(x.inserted.result_metadata.ubicacion,"ambos");
 });
 test("stock: «Ambos» sin contexto, de otro teléfono o después de otra pregunta no ejecuta SQL",async()=>{
  const x=boot("wa-gateway.ts");
@@ -97,7 +97,7 @@ test("stock: acceso denegado no recupera ni ejecuta una continuación",async()=>
 
 test("subscriber 1049: explicit link resolves SiSRL without admin role",async()=>{
  const x=boot("wa-gateway.ts",{subscriber:true,bound:true});
- const out=await x.call({phone,message_id:"subscriber",text:"stock 1802 en ambos"});assert.equal(out.reason,"SQL_RESULT");assert.equal(x.inserted.result_metadata.database_name,"SiSRL");assert.equal(x.inserted.result_metadata.producto,"1802");
+ const out=await x.call({phone,message_id:"subscriber",text:"stock 1802 en ambos"});assert.equal(out.reason,"SQL_RESULT_XLSX");assert.equal(x.inserted.result_metadata.database_name,"SiSRL");assert.equal(x.inserted.result_metadata.producto,"1802");
 });
 test("subscriber cannot query a different company or station via shared station number",async()=>{
  for(const opts of [{subscriber:true},{subscriber:true,bound:true,actualDatabase:"OtraEmpresa"},{subscriber:true,bound:true,boundStations:[2]}]){
