@@ -9,3 +9,5 @@ El trabajador devuelve columnas y filas de SQL, conservando fecha, cantidad y ba
 Instalación: actualizar el conector desde Núcleo/Datos con CAPITAN_RODOLFO.bat; no borrar perfil ni token. No confundir despliegue web con servicio local actualizado. Requiere prueba SQL real en la base autorizada, comparación del archivo, aceptación Meta. No cerrar issue antes de esa prueba.
 
 Contrato de adjunto del gateway: `{type:'xlsx',file_name,sheet_name,columns,rows}`. n8n convierte filas JSON a XLSX con Convert to File y envía documento por la credencial WhatsApp existente. No guardar credenciales ni datos de clientes en GitHub.
+
+Por defecto, los pedidos de despachos con fecha o cantidad se envían en Excel (10 si no se indica cantidad); «por texto» o «resumen» mantiene la alternativa textual. Se admite entre 1 y 100 registros.

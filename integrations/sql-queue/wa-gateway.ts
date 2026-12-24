@@ -162,7 +162,9 @@ Deno.serve(async(req:Request)=>{
   }
   // Explicit quantity / Excel: exact FECHA predicate and ID_DESPACHO ASC, no free-form SQL.
   const qtyMatch=phrase.match(/\b(\d+)\s+(?:primeros?\s+)?(?:despachos?|cargas?)\b/);
-  const excel=/\b(?:excel|xlsx|planilla)\b/.test(phrase);
+  const explicitExcel=/\b(?:excell?|xlsx|planilla)\b/.test(phrase);
+  const explicitText=/\b(?:resumen|texto)\b/.test(phrase);
+  const excel=explicitExcel||(!explicitText&&!latestDispatch&&(!!qtyMatch||!!requestedDate));
   if(dispatchRequested&&(qtyMatch||excel)){
     const cantidad=qtyMatch?Number(qtyMatch[1]):10;
     if(!Number.isSafeInteger(cantidad)||cantidad<1||cantidad>100)
