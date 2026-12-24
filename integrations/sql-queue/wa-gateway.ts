@@ -29,6 +29,18 @@ function detailResponse(job:any,phone:string,messageId:string){
   const date=String(m.fecha||"sin-fecha");
   return {...base,reason:"SQL_RESULT_XLSX",response_text:text,attachment:{type:"xlsx",file_name:"Despachos_"+date+"_estacion_"+Number(m.idEstacion)+".xlsx",sheet_name:"Despachos",columns:m.columns,rows:m.rows}};
 }
+function stockResponse(job:any,phone:string,messageId:string,forceExcel=false){
+  const m=job.result_metadata||{};
+  const base={ok:true,handled:true,allowed:true,message_id:messageId,phone};
+  if(job.status==="failed")return {...base,reason:"SQL_WORKER_FAILED",response_text:job.reply_text==="Operación no permitida."?"Actualizá Capitán Rodolfo a C101 desde Núcleo → Datos para consultar stock.":String(job.reply_text||"La consulta SQL de stock falló.")};
+  if(job.status!=="answered")return {...base,reason:"SQL_PROCESSING",response_text:"La consulta de stock sigue en proceso. Escribí «resultado» en unos segundos."};
+  const responseText=String(job.reply_text||"Consulta de stock finalizada.");
+  if(!forceExcel&&m.format!=="xlsx")return {...base,reason:"SQL_RESULT",response_text:responseText};
+  if(!Array.isArray(m.rows)||!Array.isArray(m.columns)||m.source!=="dbo.PA_ESTADISSTOCKAFECHAPORDEPOSITO")return {...base,reason:"SQL_RESULT_INVALID",response_text:"El procedimiento no devolvió el detalle completo para Excel. No voy a generar un archivo incompleto."};
+  if(!m.rows.length)return {...base,reason:"SQL_RESULT",response_text:responseText+" No hay registros para exportar."};
+  const caption="Stock producto "+String(m.producto)+" al "+String(m.fecha)+" ("+String(m.ubicacion)+"). "+m.rows.length+" registros SQL.";
+  return {...base,reason:"SQL_RESULT_XLSX",response_text:caption,attachment:{type:"xlsx",file_name:"Stock_"+String(m.producto)+"_"+String(m.fecha)+"_"+String(m.ubicacion)+".xlsx",sheet_name:"Stock",columns:m.columns,rows:m.rows}};
+}
 Deno.serve(async(req:Request)=>{
   if(req.method!=="POST")return reply({ok:false,error:"METHOD_NOT_ALLOWED"},405);
   const token=req.headers.get("x-doinglio-gateway-key")||"";
@@ -71,9 +83,10 @@ Deno.serve(async(req:Request)=>{
   const original=String(b.text||"").slice(0,8000);
   // Aceptar errores frecuentes de tipeo y comillas, sin alterar el mensaje auditado.
   const phrase=normalize(original).replace(/\bdespcho(s)?\b/g,"despacho$1").trim().replace(/^[«»“”"\x27\s]+|[«»“”"\x27\s]+$/g,"");
-  const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?))?(?:\s+en\s+(?:excel|xlsx))?[\s.!?]*$/.test(phrase.trim());
-  const wantsCompany=/\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
-  const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany;
+  const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?|stock))?(?:\s+en\s+(?:excell?|xlsx))?[\s.!?]*$/.test(phrase.trim());
+  const stockRequested=/\b(?:stocks?|existencias?)\b/.test(phrase)||(/\b(?:gondola|deposito)\b/.test(phrase)&&/\b(?:producto|articulo|codigo|codart)\b/.test(phrase));
+  const wantsCompany=!stockRequested && /\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
+  const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany||stockRequested;
   if(!isCaptain)return reply({ok:true,handled:false});
   if(!/^\d{9,15}$/.test(phone)||!messageId)return reply({ok:false,error:"MISSING_PHONE_OR_MESSAGE_ID"},400);
   await audit({event_key:"rx:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"in",stage:"received",content_text:original,metadata:{type:String(b.message_type||"unknown").slice(0,40)}});
@@ -124,6 +137,7 @@ Deno.serve(async(req:Request)=>{
       return reply({ok:true,handled:true,allowed:false,reason:"STATION_NOT_AUTHORIZED",
         response_text:"Esta consulta corresponde a una estación que ya no tenés habilitada.",message_id:messageId,phone});
     if(job.intent==="dispatches_detail")return reply(detailResponse(job,phone,messageId));
+    if(job.intent==="product_stock")return reply(stockResponse(job,phone,messageId,/\b(?:excell?|xlsx|planilla)\b/.test(phrase)));
     const label=job.intent==="today_dispatches"?"despachos de "+String(job.result_metadata?.fecha||"la fecha solicitada"):
       job.intent==="latest_dispatch"?"último despacho":"circuito de la estación";
     if(job.status==="answered"&&job.reply_text)
@@ -158,7 +172,44 @@ Deno.serve(async(req:Request)=>{
     const dt=new Date(requestedDate+"T12:00:00Z");
     if(!Number.isFinite(dt.getTime())||dt.toISOString().slice(0,10)!==requestedDate)
       return reply({ok:true,handled:true,allowed:true,reason:"INVALID_DATE",
-        response_text:"La fecha no es válida. Escribí, por ejemplo, despachos del 27/09/2026.",message_id:messageId,phone});
+        response_text:stockRequested?"La fecha no es válida. Escribí, por ejemplo, stock producto 2902 en góndola al 23/12/2026.":"La fecha no es válida. Escribí, por ejemplo, despachos del 27/09/2026.",message_id:messageId,phone});
+  }
+  // Stock de un producto: CODART numerico, fecha y ubicacion fija.
+  if(stockRequested){
+    const withoutDate=phrase.replace(/\b20\d{2}-\d{1,2}-\d{1,2}\b/g," ").replace(/\b\d{1,2}[\/-]\d{1,2}(?:[\/-]20\d{2})?\b/g," ").replace(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*\d+\b/g," ");
+    const explicit=withoutDate.match(/\b(?:producto|articulo|codigo|codart|cod)\s*(?:numero|nro\.?|#|:)?\s*(\d{1,10})\b/);
+    const nums=withoutDate.match(/\b\d+\b/g)||[];
+    const producto=explicit?explicit[1]:nums.length===1?nums[0]:"";
+    if(!/^[0-9]{1,10}$/.test(producto))
+      return reply({ok:true,handled:true,allowed:true,reason:"PRODUCT_REQUIRED",response_text:"Indicame el código numérico del artículo, por ejemplo «stock producto 2902 en góndola al 23/12/2026».",message_id:messageId,phone});
+    const wantsG=/\bgondolas?\b/.test(phrase),wantsD=/\bdepositos?\b/.test(phrase);
+    const ubicacion=(wantsG&&wantsD)||/\bambos\b/.test(phrase)?"ambos":wantsG?"gondola":wantsD?"deposito":"";
+    if(!ubicacion)return reply({ok:true,handled:true,allowed:true,reason:"LOCATION_REQUIRED",response_text:"¿Querés stock del producto "+producto+" en góndola, depósito o ambos? Repetí el código y la ubicación.",message_id:messageId,phone});
+    const fecha=requestedDate||nowArg;
+    const format=/\b(?:excell?|xlsx|planilla)\b/.test(phrase)?"xlsx":"text";
+    const {data:access,error:ae}=await sb.from("doinglio_phone_access").select("station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+    if(ae)return reply({ok:false,error:"STATION_ACCESS_LOOKUP_FAILED"},500);
+    const stations=Array.isArray(access?.station_ids)?access.station_ids.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0):[];
+    const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
+    const selected=match?Number(match[1]):stations.length===1?stations[0]:null;
+    if(selected===null||!stations.includes(selected))return reply({ok:true,handled:true,allowed:false,reason:"STATION_REQUIRED",response_text:"Indicame una estación habilitada: "+stations.join(", ")+".",message_id:messageId,phone});
+    const {data:installations,error:ie}=await sb.from("doinglio_core_installations").select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+    if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
+    const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(selected)).map(i=>String(i.database_name)))];
+    if(companies.length!==1)return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_REQUIRED",response_text:"No hay una empresa vinculada inequívocamente para esta estación.",message_id:messageId,phone});
+    const metadata={idEstacion:selected,fecha,producto,ubicacion,database_name:companies[0],format,source:"whatsapp"};
+    const {error:qerr}=await sb.from("doinglio_sql_question_queue").upsert({wa_message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",question:original,intent:"product_stock",result_metadata:metadata},{onConflict:"wa_message_id,specialist_key",ignoreDuplicates:true});
+    if(qerr)return reply({ok:false,error:"QUEUE_FAILED"},500);
+    await audit({event_key:"queue:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"system",stage:"enqueued",reason:"product_stock"});
+    const deadline=Date.now()+23500;
+    do {
+      const {data:job,error:je}=await sb.from("doinglio_sql_question_queue").select("status,intent,reply_text,result_metadata").eq("wa_message_id",messageId).eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+      if(je)return reply({ok:false,error:"RESULT_LOOKUP_FAILED"},500);
+      if(job?.intent==="product_stock"&&["answered","failed"].includes(job.status))return reply(stockResponse(job,phone,messageId));
+      if(Date.now()>=deadline)break;
+      await new Promise(resolve=>setTimeout(resolve,1500));
+    }while(Date.now()<deadline);
+    return reply({ok:true,handled:true,allowed:true,reason:"SQL_PROCESSING",response_text:"Stock del artículo "+producto+" al "+fecha+" en "+ubicacion+": sigue en proceso. Escribí «resultado» para ver los datos SQL.",message_id:messageId,phone});
   }
   // Explicit quantity / Excel: exact FECHA predicate and ID_DESPACHO ASC, no free-form SQL.
   const qtyMatch=phrase.match(/\b(\d+)\s+(?:primeros?\s+)?(?:despachos?|cargas?)\b/);
