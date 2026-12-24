@@ -40,6 +40,48 @@ Deno.serve(async (req: Request) => {
   const action = String(body?.action || "");
   try {
     if (action === "health") return json({ok:true, configured:true, role:isWorker?"worker":"n8n"});
+    if (action === "link_installation") {
+      // Solo el conector local con la clave protegida del trabajador puede registrar
+      // una instalación. El teléfono debe estar previamente aprobado como administrador.
+      if (!isWorker) return fail("WORKER_REQUIRED",403);
+      const phone=String(body.phone||"").replace(/[^0-9]/g,"");
+      const installationId=String(body.installation_id||"");
+      const database=String(body.database_name||"").trim().slice(0,120);
+      const stations=Array.isArray(body.station_ids)
+        ? [...new Set(body.station_ids.map(Number))].sort((a,b)=>a-b):[];
+      if (!/^\d{9,15}$/.test(phone)||!validUuid(installationId)||!database||
+          !stations.length||stations.length>64||
+          stations.some(n=>!Number.isSafeInteger(n)||n<1||n>2147483647)||
+          body.confirmed!==true) return fail("INVALID_LINK_REQUEST",400);
+      const {data:access,error:lookupError}=await db.from("doinglio_phone_access")
+        .select("enabled,payment_exempt,paid_until,access_role")
+        .eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+      if(lookupError)return fail("ACCESS_LOOKUP_FAILED",500);
+      if(!access?.enabled||!["admin","owner"].includes(String(access.access_role))||
+        !(access.payment_exempt===true||(access.paid_until&&Date.parse(access.paid_until)>Date.now())))
+        return fail("ADMIN_NOT_AUTHORIZED",403);
+      const {data:existing,error:existingError}=await db.from("doinglio_core_installations")
+        .select("installation_id,admin_phone_e164")
+        .eq("specialist_key","capitan-rodolfo").eq("admin_phone_e164",phone).maybeSingle();
+      if(existingError)return fail("INSTALLATION_LOOKUP_FAILED",500);
+      if(existing&&existing.installation_id!==installationId)return fail("OTHER_INSTALLATION_ALREADY_LINKED",409);
+      const {data:used,error:usedError}=await db.from("doinglio_core_installations")
+        .select("admin_phone_e164").eq("installation_id",installationId).maybeSingle();
+      if(usedError)return fail("INSTALLATION_ID_LOOKUP_FAILED",500);
+      if(used&&used.admin_phone_e164!==phone)return fail("INSTALLATION_OWNED_BY_OTHER_USER",403);
+      const {error:saveError}=await db.from("doinglio_core_installations").upsert({
+        installation_id:installationId,specialist_key:"capitan-rodolfo",
+        admin_phone_e164:phone,database_name:database,
+        station_ids:stations,linked_at:new Date().toISOString(),last_seen_at:new Date().toISOString()
+      },{onConflict:"installation_id"});
+      if(saveError)return fail("INSTALLATION_SAVE_FAILED",500);
+      const {error:permError}=await db.from("doinglio_phone_access")
+        .update({station_ids:stations}).eq("phone_e164",phone)
+        .eq("specialist_key","capitan-rodolfo");
+      if(permError)return fail("STATION_PERMISSION_UPDATE_FAILED",500);
+      return json({ok:true,linked:true,specialist_key:"capitan-rodolfo",
+        installation_id:installationId,station_ids:stations});
+    }
     if (action === "enqueue") {
       if (!isN8n) return fail("FORBIDDEN",403);
       const phone = String(body.phone || "").replace(/[^0-9]/g, "");
@@ -74,7 +116,7 @@ Deno.serve(async (req: Request) => {
           await db.from("doinglio_sql_question_queue").update({status:"failed",completed_at:new Date().toISOString(),reply_text:"Acceso no autorizado o estación no permitida."}).eq("id",job.id).eq("status","claimed");
           continue;
         }
-        return json({ok:true,job:{id:job.id,intent:job.intent,idEstacion:station}});
+        return json({ok:true,job:{id:job.id,intent:job.intent,idEstacion:station,fecha:typeof job.result_metadata?.fecha==="string"?job.result_metadata.fecha:null,...(job.intent==="dispatches_detail"?{cantidad:job.result_metadata?.cantidad,database_name:job.result_metadata?.database_name,format:job.result_metadata?.format}:{})}});
       }
       return json({ok:true,job:null});
     }
@@ -86,12 +128,47 @@ Deno.serve(async (req: Request) => {
       if (!reply) return fail("REPLY_REQUIRED");
       const metadata = body.summary && typeof body.summary==="object" && !Array.isArray(body.summary) ? body.summary : {};
       const sanitized:any={};
-      for (const k of ["idEstacion","tanks","hoses","dispatches","receipts","source"]) {
+      for (const k of ["idEstacion","fecha","tanks","hoses","dispatches","receipts","source"]) {
         if(k in metadata && (typeof metadata[k]==="string" || typeof metadata[k]==="number")) sanitized[k]=metadata[k];
+      }
+      // Preserve authorized station/date on success AND failure so WhatsApp
+      // can validate the ownership of a previous result. A worker failure
+      // previously replaced metadata with {} and misreported authorization.
+      const existing=await db.from("doinglio_sql_question_queue")
+        .select("intent,result_metadata").eq("id",body.id).eq("status","claimed").maybeSingle();
+      if(existing.error) throw new Error("COMPLETE_LOOKUP_FAILED");
+      if(!existing.data) return fail("JOB_NOT_CLAIMED",409);
+      const saved=existing.data.result_metadata||{};
+      const keep:any={};
+      for(const k of ["idEstacion","fecha","source"]){
+        if(typeof saved[k]==="number" || typeof saved[k]==="string") keep[k]=saved[k];
+      }
+      // Detail contract: never overwrite station/date/quantity/format with worker input.
+      if(existing.data.intent==="dispatches_detail"){
+        for(const k of ["cantidad","format","database_name"]) if(typeof saved[k]==="string"||typeof saved[k]==="number") keep[k]=saved[k];
+        if(ok){
+          if(metadata.idEstacion!==saved.idEstacion||String(metadata.fecha||"")!==String(saved.fecha||"")||
+             metadata.cantidad!==saved.cantidad||String(metadata.database_name).toLowerCase()!==String(saved.database_name).toLowerCase()||
+             metadata.format!==saved.format||metadata.source!=="dbo.Despachos.FECHA"||
+             !Array.isArray(metadata.rows)||metadata.rows.length>Number(saved.cantidad)||
+             !Array.isArray(metadata.columns)||!metadata.columns.length||metadata.columns.length>300||
+             metadata.columns.some((c:any)=>typeof c!=="string"||!c||c.length>128)||new Set(metadata.columns).size!==metadata.columns.length||
+             metadata.rows.length!==metadata.dispatches||
+             metadata.rows.some((row:any)=>!row||typeof row!=="object"||Array.isArray(row)||metadata.columns.some((c:string)=>!Object.prototype.hasOwnProperty.call(row,c)||!(row[c]===null||["string","number","boolean"].includes(typeof row[c]))))||
+             JSON.stringify(metadata.rows).length>250000) {
+            const {error:failed}=await db.from("doinglio_sql_question_queue").update({status:"failed",completed_at:new Date().toISOString(),reply_text:"El detalle SQL no pudo verificarse o supera el tamaño permitido; pedí menos registros.",result_metadata:keep}).eq("id",body.id).eq("status","claimed");
+            if(failed) throw new Error("DETAIL_VALIDATION_FAILED");
+            return json({ok:true,id:body.id,verified:false});
+          }
+          sanitized.columns=metadata.columns;
+          if(saved.format==="xlsx") sanitized.rows=metadata.rows;
+          sanitized.dispatches=metadata.rows.length;
+        }
+        delete sanitized.idEstacion;delete sanitized.fecha;
       }
       const {data,error}=await db.from("doinglio_sql_question_queue")
         .update({status:ok?"answered":"failed",reply_text:reply,completed_at:new Date().toISOString(),
-          result_metadata:sanitized})
+          result_metadata:{...keep,...sanitized}})
         .eq("id",body.id).eq("status","claimed").select("id").maybeSingle();
       if(error) throw new Error("COMPLETE_FAILED");
       if(!data) return fail("JOB_NOT_CLAIMED",409);

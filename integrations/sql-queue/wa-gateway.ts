@@ -1,0 +1,251 @@
+
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import {createClient} from "npm:@supabase/supabase-js@2";
+const sb=createClient(Deno.env.get("SUPABASE_URL")!,Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,{auth:{persistSession:false}});
+const reply=(d:unknown,s=200)=>new Response(JSON.stringify(d),{status:s,headers:{"content-type":"application/json","cache-control":"no-store"}});
+const digits=(s:any)=>String(s??"").replace(/\D/g,"");
+const secure=(a:string,b:string)=>{if(a.length!==b.length||!a.length)return false;let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;};
+const normalize=(s:string)=>s.toLocaleLowerCase("es-AR").normalize("NFD").replace(/[\u0300-\u036f]/g,"");
+const texts:Record<string,string>={
+not_registered:"Tu número no está dado de alta para hablar con Capitán Rodolfo. Solicitá tu habilitación al administrador de DoingLio.",
+disabled:"Tu acceso a Capitán Rodolfo está suspendido. Contactá al administrador de DoingLio para solicitar la reactivación.",
+payment_expired:"Tu suscripción a Capitán Rodolfo está vencida. Regularizá el pago con el administrador de DoingLio para continuar.",
+unavailable:"Capitán Rodolfo recibió tu consulta, pero su conector SQL local todavía no está vinculado a WhatsApp. Tu pregunta quedó pendiente; no voy a inventar datos de la estación.",
+not_supported:"Tu consulta llegó a Capitán Rodolfo, pero todavía no tengo una operación SQL autorizada para esa pregunta. Hoy podés pedirme los tanques o el último despacho de una estación habilitada. Registré tu pregunta para ampliar las funciones, sin inventar datos."
+};
+async function audit(entry:any){
+  const {error}=await sb.from("doinglio_wa_message_audit").upsert(entry,{onConflict:"event_key",ignoreDuplicates:true});
+  if(error)throw new Error("AUDIT_WRITE_FAILED:"+error.message);
+}
+function detailResponse(job:any,phone:string,messageId:string){
+  const m=job.result_metadata||{};
+  const base={ok:true,handled:true,allowed:true,message_id:messageId,phone};
+  if(job.status==="failed")return {...base,reason:"SQL_WORKER_FAILED",response_text:job.reply_text==="Operación no permitida."?"Actualizá el conector de Capitán Rodolfo desde Núcleo → Datos para habilitar el detalle y Excel.":String(job.reply_text||"La consulta SQL falló.")};
+  if(job.status!=="answered")return {...base,reason:"SQL_PROCESSING",response_text:"El detalle sigue procesándose. Escribí «resultado» en unos segundos."};
+  const text=String(job.reply_text||"Consulta finalizada.");
+  if(m.format!=="xlsx")return {...base,reason:"SQL_RESULT",response_text:text};
+  if(!Array.isArray(m.rows)||!Array.isArray(m.columns)||m.source!=="dbo.Despachos.FECHA")return {...base,reason:"SQL_RESULT_INVALID",response_text:"El conector no devolvió el detalle completo para Excel. No voy a generar un archivo incompleto."};
+  if(!m.rows.length)return {...base,reason:"SQL_RESULT",response_text:text+" No hay registros para exportar."};
+  const date=String(m.fecha||"sin-fecha");
+  return {...base,reason:"SQL_RESULT_XLSX",response_text:text,attachment:{type:"xlsx",file_name:"Despachos_"+date+"_estacion_"+Number(m.idEstacion)+".xlsx",sheet_name:"Despachos",columns:m.columns,rows:m.rows}};
+}
+Deno.serve(async(req:Request)=>{
+  if(req.method!=="POST")return reply({ok:false,error:"METHOD_NOT_ALLOWED"},405);
+  const token=req.headers.get("x-doinglio-gateway-key")||"";
+  const {data:key,error:kerr}=await sb.rpc("doinglio_gateway_secret",{p_name:"doinglio_wa_gateway_key"});
+  if(kerr||!key)return reply({ok:false,error:"GATEWAY_NOT_CONFIGURED"},503);
+  if(!secure(token,String(key)))return reply({ok:false,error:"UNAUTHORIZED"},401);
+  let b:any;try{b=await req.json();}catch{return reply({ok:false,error:"INVALID_JSON"},400);}
+  const action=String(b.action||"authorize");
+  if(action==="health")return reply({ok:true,component:"doinglio-wa-gateway",permissions:true});
+  if(action==="observe"){
+    const phone=digits(b.phone);
+    const messageId=String(b.message_id||"").slice(0,300);
+    if(!/^\d{9,15}$/.test(phone)||!messageId) return reply({ok:false,error:"OBSERVE_FIELDS_REQUIRED"},400);
+    const type=String(b.message_type||"unknown").slice(0,40);
+    const text=String(b.text||"").slice(0,4000);
+    await audit({event_key:"general:rx:"+messageId, message_id:messageId,
+      phone_e164:phone, specialist_key:null,direction:"in",stage:"received",
+      content_text:text,metadata:{type,source:"whatsapp_main"}});
+    return reply({ok:true,logged:true,message_id:messageId});
+  }
+  if(action==="outbound"||action==="outbound_general"){
+    const phone=digits(b.phone);const related=String(b.related_message_id||"").slice(0,300);
+    const outbound=String(b.message_id||"").slice(0,300);
+    const stage=b.accepted===true?"send_accepted":"send_failed";
+    if(!phone||!related)return reply({ok:false,error:"REQUIRED_FIELDS"},400);
+    await audit({event_key:"tx:"+related+":"+stage,phone_e164:phone,related_message_id:related,
+      message_id:outbound||null,specialist_key:action==="outbound_general"?null:"capitan-rodolfo",direction:"out",stage,
+      reason:b.accepted===true?"whatsapp_api_accepted":"whatsapp_send_error",content_text:String(b.response_text||"").slice(0,8000),metadata:{workflow:"DoingLio"}});
+    return reply({ok:true,stage});
+  }
+  if(action==="delivery"){
+    const status=String(b.status||"");if(!["delivered","read","failed"].includes(status))return reply({ok:false,error:"INVALID_DELIVERY_STATUS"},400);
+    const outbound=String(b.message_id||"");if(!outbound)return reply({ok:false,error:"MESSAGE_ID_REQUIRED"},400);
+    await audit({event_key:"delivery:"+outbound+":"+status,phone_e164:digits(b.phone)||null,
+      message_id:outbound,specialist_key:"capitan-rodolfo",direction:"out",stage:status,metadata:{source:"meta_webhook"}});
+    return reply({ok:true,stage:status});
+  }
+  if(action!=="authorize")return reply({ok:false,error:"UNKNOWN_ACTION"},400);
+  const phone=digits(b.phone);const messageId=String(b.message_id||"").slice(0,300);
+  const original=String(b.text||"").slice(0,8000);
+  // Aceptar errores frecuentes de tipeo y comillas, sin alterar el mensaje auditado.
+  const phrase=normalize(original).replace(/\bdespcho(s)?\b/g,"despacho$1").trim().replace(/^[«»“”"\x27\s]+|[«»“”"\x27\s]+$/g,"");
+  const wantsResult=/^(?:(?:dame|mostrame|mostra|ver|consulta)\s+)?(?:el\s+)?resultado(?:\s+(?:de|del)\s+(?:la\s+)?(?:consulta|despachos?|cargas?))?(?:\s+en\s+(?:excel|xlsx))?[\s.!?]*$/.test(phrase.trim());
+  const wantsCompany=/\b(?:empresa|empresas)\b/.test(phrase) && !/\b(?:tanques?|despachos?|cargas?|surtidores?|mangueras?|ventas|compras|iva)\b/.test(phrase);
+  const isCaptain=/(^|[^a-z])(capitan|rodolfo|tanques?|surtidores?|mangueras?|despachos?|cargas?)([^a-z]|$)/.test(phrase)||wantsResult||wantsCompany;
+  if(!isCaptain)return reply({ok:true,handled:false});
+  if(!/^\d{9,15}$/.test(phone)||!messageId)return reply({ok:false,error:"MISSING_PHONE_OR_MESSAGE_ID"},400);
+  await audit({event_key:"rx:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"in",stage:"received",content_text:original,metadata:{type:String(b.message_type||"unknown").slice(0,40)}});
+  const {data:rows,error}=await sb.rpc("doinglio_check_phone_access",{p_phone:phone,p_specialist:"capitan-rodolfo"});
+  if(error) return reply({ok:false,error:"ACCESS_CHECK_FAILED"},500);
+  const a=Array.isArray(rows)?rows[0]:rows;
+  const reason=a?.reason||"not_registered";
+  if(!a?.allowed){
+    await audit({event_key:"deny:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"system",stage:"rejected",reason});
+    return reply({ok:true,handled:true,allowed:false,reason,response_text:texts[reason]||texts.not_registered,message_id:messageId,phone});
+  }
+  await audit({event_key:"allow:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"system",stage:"authorized",reason:"allowed"});
+  if(wantsCompany){
+    const {data:access,error:ae}=await sb.from("doinglio_phone_access")
+      .select("display_name,station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+    if(ae)return reply({ok:false,error:"COMPANY_ACCESS_LOOKUP_FAILED"},500);
+    const stations=Array.isArray(access?.station_ids)?access.station_ids.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0):[];
+    const {data:installations,error:ie}=await sb.from("doinglio_core_installations")
+      .select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+    if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
+    const linked=(installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.some(n=>stations.includes(Number(n))));
+    const companies=[...new Set(linked.map(i=>String(i.database_name)))];
+    if(companies.length!==1)return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_REQUIRED",
+      response_text:companies.length>1?"Tu teléfono tiene más de una empresa vinculada. Confirmá con el administrador cuál corresponde.":"Tu teléfono está autorizado, pero todavía no tiene una empresa vinculada de manera inequívoca. Pedile al administrador que la asigne.",
+      message_id:messageId,phone});
+    const db=companies[0];const label=db.toLowerCase()==="sisrl"?"Si SRL":db;
+    const name=String(access?.display_name||"").trim();
+    await audit({event_key:"company:"+messageId+":capitan",message_id:messageId,phone_e164:phone,
+      specialist_key:"capitan-rodolfo",direction:"system",stage:"company_resolved",reason:"COMPANY_LINK_VERIFIED"});
+    return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_VERIFIED",
+      response_text:"Hola"+(name?", "+name:"")+". Soy DoingLio, tu asistente de "+label+".",message_id:messageId,phone});
+  }
+  if(wantsResult){
+    const {data:access,error:ae}=await sb.from("doinglio_phone_access").select("station_ids")
+      .eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+    if(ae)return reply({ok:false,error:"STATION_ACCESS_LOOKUP_FAILED"},500);
+    const allowedStations=Array.isArray(access?.station_ids)?access.station_ids.map(Number):[];
+    const since=new Date(Date.now()-600000).toISOString();
+    const {data:jobs,error:je}=await sb.from("doinglio_sql_question_queue")
+      .select("status,intent,reply_text,requested_at,result_metadata")
+      .eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo")
+      .gte("requested_at",since).order("requested_at",{ascending:false}).limit(1);
+    if(je)return reply({ok:false,error:"RESULT_LOOKUP_FAILED"},500);
+    const job=jobs?.[0];
+    if(!job)return reply({ok:true,handled:true,allowed:true,reason:"NO_RECENT_SQL_JOB",
+      response_text:"No encuentro una consulta reciente. Pedime, por ejemplo, «despachos del 27/09/2026».",message_id:messageId,phone});
+    if(!allowedStations.includes(Number(job.result_metadata?.idEstacion)))
+      return reply({ok:true,handled:true,allowed:false,reason:"STATION_NOT_AUTHORIZED",
+        response_text:"Esta consulta corresponde a una estación que ya no tenés habilitada.",message_id:messageId,phone});
+    if(job.intent==="dispatches_detail")return reply(detailResponse(job,phone,messageId));
+    const label=job.intent==="today_dispatches"?"despachos de "+String(job.result_metadata?.fecha||"la fecha solicitada"):
+      job.intent==="latest_dispatch"?"último despacho":"circuito de la estación";
+    if(job.status==="answered"&&job.reply_text)
+      return reply({ok:true,handled:true,allowed:true,reason:"SQL_RESULT",
+        response_text:String(job.reply_text)+" (resultado de la consulta "+new Date(job.requested_at).toLocaleString("es-AR",{timeZone:"America/Argentina/Buenos_Aires"})+")",
+        message_id:messageId,phone});
+    if(job.status==="failed")
+      return reply({ok:true,handled:true,allowed:true,reason:"SQL_WORKER_FAILED",
+        response_text:"La consulta de "+label+" falló: "+String(job.reply_text||"error sin detalle")+". Revisá Núcleo → Datos.",
+        message_id:messageId,phone});
+    return reply({ok:true,handled:true,allowed:true,reason:"SQL_PROCESSING",
+      response_text:"La consulta de "+label+" todavía está en proceso. Pedí «resultado» nuevamente en unos segundos.",
+      message_id:messageId,phone});
+  }
+  // Catálogo de intenciones: una frase natural selecciona una operación SQL verificada.
+  const latestDispatch=/(?:\b(?:ultimo|ultima|reciente)\b.{0,45}\bdespach(?:o|os)\b|\bdespach(?:o|os)\b.{0,45}\b(?:ultimo|ultima|reciente)\b)/.test(phrase);
+  const tankRequested=/(^|[^a-z])tanques?([^a-z]|$)/.test(phrase);
+  const dispatchRequested=/\b(?:despachos?|cargas?)\b/.test(phrase);
+  const nowArg=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Argentina/Buenos_Aires",
+    year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+  const explicitISO=phrase.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+  const localDMY=phrase.match(/\b(\d{1,2})[\/-](\d{1,2})(?:[\/-](20\d{2}))?\b/);
+  let requestedDate:string|null=null;
+  if(explicitISO) requestedDate=[explicitISO[1],explicitISO[2].padStart(2,"0"),explicitISO[3].padStart(2,"0")].join("-");
+  else if(localDMY) requestedDate=[localDMY[3]||nowArg.slice(0,4),localDMY[2].padStart(2,"0"),localDMY[1].padStart(2,"0")].join("-");
+  else if(/\b(?:hoy|actual)\b/.test(phrase)) requestedDate=nowArg;
+  else if(/\bayer\b/.test(phrase)){
+    const yesterday=new Date(nowArg+"T12:00:00Z");yesterday.setUTCDate(yesterday.getUTCDate()-1);
+    requestedDate=yesterday.toISOString().slice(0,10);
+  }
+  if(requestedDate){
+    const dt=new Date(requestedDate+"T12:00:00Z");
+    if(!Number.isFinite(dt.getTime())||dt.toISOString().slice(0,10)!==requestedDate)
+      return reply({ok:true,handled:true,allowed:true,reason:"INVALID_DATE",
+        response_text:"La fecha no es válida. Escribí, por ejemplo, despachos del 27/09/2026.",message_id:messageId,phone});
+  }
+  // Explicit quantity / Excel: exact FECHA predicate and ID_DESPACHO ASC, no free-form SQL.
+  const qtyMatch=phrase.match(/\b(\d+)\s+(?:primeros?\s+)?(?:despachos?|cargas?)\b/);
+  const excel=/\b(?:excel|xlsx|planilla)\b/.test(phrase);
+  if(dispatchRequested&&(qtyMatch||excel)){
+    const cantidad=qtyMatch?Number(qtyMatch[1]):10;
+    if(!Number.isSafeInteger(cantidad)||cantidad<1||cantidad>100)
+      return reply({ok:true,handled:true,allowed:true,reason:"INVALID_QUANTITY",response_text:"Pedime entre 1 y 100 despachos por consulta.",message_id:messageId,phone});
+    if(!requestedDate&&!qtyMatch)
+      return reply({ok:true,handled:true,allowed:true,reason:"DATE_REQUIRED",response_text:"Indicame una fecha o una cantidad, por ejemplo «10 despachos del 23/12/2026 en Excel».",message_id:messageId,phone});
+    if(/\bultimos?\b/.test(phrase))
+      return reply({ok:true,handled:true,allowed:true,reason:"ORDER_REQUIRED",response_text:"El detalle configurado devuelve los primeros despachos ordenados por ID_DESPACHO ascendente. Pedime «10 despachos» si querés ese orden.",message_id:messageId,phone});
+    const {data:access,error:ae}=await sb.from("doinglio_phone_access").select("station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+    if(ae)return reply({ok:false,error:"STATION_ACCESS_LOOKUP_FAILED"},500);
+    const stations=Array.isArray(access?.station_ids)?access.station_ids.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0):[];
+    const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
+    const selected=match?Number(match[1]):stations.length===1?stations[0]:null;
+    if(selected===null||!stations.includes(selected))return reply({ok:true,handled:true,allowed:false,reason:"STATION_REQUIRED",response_text:"Indicame una estación habilitada: "+stations.join(", ")+".",message_id:messageId,phone});
+    const {data:installations,error:ie}=await sb.from("doinglio_core_installations").select("database_name,station_ids").eq("admin_phone_e164",phone).eq("specialist_key","capitan-rodolfo");
+    if(ie)return reply({ok:false,error:"COMPANY_INSTALLATION_LOOKUP_FAILED"},500);
+    const companies=[...new Set((installations||[]).filter(i=>i.database_name&&Array.isArray(i.station_ids)&&i.station_ids.map(Number).includes(selected)).map(i=>String(i.database_name)))];
+    if(companies.length!==1)return reply({ok:true,handled:true,allowed:true,reason:"COMPANY_LINK_REQUIRED",response_text:"No hay una empresa vinculada inequívocamente para esta estación.",message_id:messageId,phone});
+    const format=excel?"xlsx":"text";
+    const metadata={idEstacion:selected,fecha:requestedDate||"",cantidad,database_name:companies[0],format,source:"whatsapp"};
+    const {error:qerr}=await sb.from("doinglio_sql_question_queue").upsert({wa_message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",question:original,intent:"dispatches_detail",result_metadata:metadata},{onConflict:"wa_message_id,specialist_key",ignoreDuplicates:true});
+    if(qerr)return reply({ok:false,error:"QUEUE_FAILED"},500);
+    await audit({event_key:"queue:"+messageId+":capitan",message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",direction:"system",stage:"enqueued",reason:"dispatches_detail"});
+    // Wait briefly for this exact authorized job; if SQL is slow, result can be retrieved later.
+    const deadline=Date.now()+23500;
+    do {
+      const {data:job,error:je}=await sb.from("doinglio_sql_question_queue").select("status,intent,reply_text,result_metadata").eq("wa_message_id",messageId).eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+      if(je)return reply({ok:false,error:"RESULT_LOOKUP_FAILED"},500);
+      if(job?.intent==="dispatches_detail"&&["answered","failed"].includes(job.status))return reply(detailResponse(job,phone,messageId));
+      if(Date.now()>=deadline)break;
+      await new Promise(resolve=>setTimeout(resolve,1500));
+    }while(Date.now()<deadline);
+    return reply({ok:true,handled:true,allowed:true,reason:"SQL_PROCESSING",response_text:"Consulta de "+cantidad+" despachos en proceso. Escribí «resultado» en unos segundos"+(excel?" para recibir el Excel.":"."),message_id:messageId,phone});
+  }
+  const dailyRequested=dispatchRequested&&(!!requestedDate||!latestDispatch);
+  if(dispatchRequested&&!latestDispatch&&!requestedDate)
+    return reply({ok:true,handled:true,allowed:true,reason:"DATE_REQUIRED",
+      response_text:"¿De qué fecha querés los despachos? Escribí «despachos de hoy», «despachos de ayer» o «despachos del 27/09/2026».",
+      message_id:messageId,phone});
+  if(latestDispatch||tankRequested||dailyRequested){
+    const intent=dailyRequested?"today_dispatches":latestDispatch?"latest_dispatch":"station_circuit";
+    const subject=dailyRequested?"los despachos del "+requestedDate:latestDispatch?"el último despacho":"los tanques";
+    const {data:access,error:accessError}=await sb.from("doinglio_phone_access")
+      .select("station_ids").eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").maybeSingle();
+    if(accessError)return reply({ok:false,error:"STATION_ACCESS_LOOKUP_FAILED"},500);
+    const stations=Array.isArray(access?.station_ids)
+      ? access.station_ids.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0):[];
+    if(!stations.length)return reply({ok:true,handled:true,allowed:true,reason:"STATION_NOT_LINKED",
+      response_text:"Tu teléfono está autorizado para Capitán Rodolfo, pero todavía no tiene asignadas las estaciones de tu base SQL. No ejecuté ninguna consulta.",message_id:messageId,phone});
+    const match=phrase.match(/\bestacion(?:es)?\s*(?:numero|nro\.?|#)?\s*(\d+)\b/);
+    const selected=match?Number(match[1]):(stations.length===1?stations[0]:null);
+    if(selected===null)return reply({ok:true,handled:true,allowed:true,reason:"STATION_REQUIRED",
+      response_text:"¿De qué estación querés consultar "+subject+"? Tenés habilitadas: "+stations.join(", ")+". Escribí, por ejemplo, "+subject+" de la estación "+stations[0]+".",message_id:messageId,phone});
+    if(!stations.includes(selected))return reply({ok:true,handled:true,allowed:false,reason:"STATION_NOT_AUTHORIZED",
+      response_text:"Tu teléfono no tiene habilitada esa estación para Capitán Rodolfo.",message_id:messageId,phone});
+    // La fecha forma parte de la clave de consulta. Resultados diarios se refrescan en cada pregunta nueva,
+    // salvo si se repite durante 15 segundos para recoger el resultado del job anterior.
+    const since=new Date(Date.now()-(/(?:actualiza|refresca|consulta nueva)/.test(phrase)?0:90000)).toISOString();
+    const relevantMeta=dailyRequested?{idEstacion:selected,fecha:requestedDate}:{idEstacion:selected};
+    const recent=await sb.from("doinglio_sql_question_queue").select("id,status,reply_text,requested_at")
+      .eq("phone_e164",phone).eq("specialist_key","capitan-rodolfo").eq("intent",intent)
+      .contains("result_metadata",relevantMeta).gte("requested_at",since)
+      .order("requested_at",{ascending:false}).limit(1);
+    if(recent.error)return reply({ok:false,error:"RECENT_QUERY_FAILED"},500);
+    const previous=recent.data?.[0];
+    if(previous?.status==="answered"&&previous.reply_text&&intent==="station_circuit")return reply({ok:true,handled:true,allowed:true,reason:"SQL_RESULT",
+      response_text:String(previous.reply_text)+" (consulta reciente)",message_id:messageId,phone});
+    if(previous?.status==="failed")return reply({ok:true,handled:true,allowed:true,reason:"SQL_WORKER_FAILED",
+      response_text:previous.reply_text==="Operación no permitida."
+        ?"El servicio SQL de tu PC recibió la pregunta pero todavía ejecuta una versión anterior que no admite esta operación. Actualizá el conector desde Núcleo → Datos; no voy a mostrar datos viejos."
+        :"La consulta llegó al servicio SQL, pero falló: "+String(previous.reply_text||"sin detalle")+". Revisá Núcleo → Datos antes de repetirla.",
+      message_id:messageId,phone});
+    if(previous?.status==="pending"||previous?.status==="claimed")return reply({ok:true,handled:true,allowed:true,reason:"SQL_PROCESSING",
+      response_text:"La consulta de "+subject+" de la estación "+selected+" sigue procesándose. Escribí «resultado» en unos segundos para consultar el estado.",message_id:messageId,phone});
+    const {error:qerr}=await sb.from("doinglio_sql_question_queue").upsert({
+      wa_message_id:messageId,phone_e164:phone,specialist_key:"capitan-rodolfo",question:original,
+      intent,result_metadata:{idEstacion:selected,source:"whatsapp",...(dailyRequested?{fecha:requestedDate}:{})}
+    },{onConflict:"wa_message_id,specialist_key",ignoreDuplicates:true});
+    if(qerr)return reply({ok:false,error:"QUEUE_FAILED"},500);
+    await audit({event_key:"queue:"+messageId+":capitan",message_id:messageId,phone_e164:phone,
+      specialist_key:"capitan-rodolfo",direction:"system",stage:"enqueued",reason:intent});
+    return reply({ok:true,handled:true,allowed:true,reason:"SQL_QUEUED",
+      response_text:"Recibí tu consulta sobre "+subject+" de la estación "+selected+". Ya está en la cola del conector local. Escribí «resultado» en unos segundos para ver los datos obtenidos de SQL Server.",message_id:messageId,phone});
+  }
+  return reply({ok:true,handled:true,allowed:true,reason:"unsupported_intent",response_text:texts.not_supported,message_id:messageId,phone});
+});
