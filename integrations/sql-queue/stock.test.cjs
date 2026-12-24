@@ -18,7 +18,11 @@ function boot(file,opts={}){
      return {data:audits.filter(a=>Object.entries(filters).every(([k,v])=>a[k]===v)&&Object.entries(excluded).every(([k,v])=>a[k]!==v)&&Object.entries(minimum).every(([k,v])=>a[k]>=v)).reverse().slice(0,1),error:null};
     }
     if(table==="doinglio_phone_access")return {data:{enabled:true,payment_exempt:true,station_ids:[1]},error:null};
-    if(table==="doinglio_core_installations")return {data:[{database_name:"SiSRL",station_ids:[1]}],error:null};
+    if(table==="doinglio_core_installations"){
+      if(filters.installation_id)return {data:opts.bound?{database_name:opts.actualDatabase||"SiSRL",station_ids:opts.boundStations||[1]}:null,error:null};
+      return {data:opts.subscriber?[]:[{database_name:"SiSRL",station_ids:[1]}],error:null};
+    }
+    if(table==="doinglio_phone_installation_access")return {data:opts.bound?{installation_id:id,database_name:opts.pinnedDatabase||"SiSRL"}:null,error:null};
     if(table==="doinglio_sql_question_queue"){
       if(action==="upsert"){inserted=values;return {error:null}}
       if(action==="update"){updated=values;return {data:{id},error:null}}
@@ -89,4 +93,14 @@ test("stock: «Ambos» sin contexto, de otro teléfono o después de otra pregun
 });
 test("stock: acceso denegado no recupera ni ejecuta una continuación",async()=>{
  const x=boot("wa-gateway.ts",{allowed:false});const out=await x.call({phone,message_id:"denied",text:"1802 ambos"});assert.equal(out.allowed,false);assert.equal(x.inserted,undefined);
+});
+
+test("subscriber 1049: explicit link resolves SiSRL without admin role",async()=>{
+ const x=boot("wa-gateway.ts",{subscriber:true,bound:true});
+ const out=await x.call({phone,message_id:"subscriber",text:"stock 1802 en ambos"});assert.equal(out.reason,"SQL_RESULT");assert.equal(x.inserted.result_metadata.database_name,"SiSRL");assert.equal(x.inserted.result_metadata.producto,"1802");
+});
+test("subscriber cannot query a different company or station via shared station number",async()=>{
+ for(const opts of [{subscriber:true},{subscriber:true,bound:true,actualDatabase:"OtraEmpresa"},{subscriber:true,bound:true,boundStations:[2]}]){
+ const x=boot("wa-gateway.ts",opts);const out=await x.call({phone,message_id:"subscriber-denied",text:"stock 1802 en ambos"});assert.equal(out.reason,"COMPANY_LINK_REQUIRED");assert.equal(x.inserted,undefined);
+ }
 });
