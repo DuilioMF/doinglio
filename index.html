@@ -202,12 +202,12 @@ radial-gradient(circle at 50% 42%,#2b2218,#0f0d0a 67%);border:1px solid #d7ad5d7
     <div class="section-head reveal">
       <small>Especialistas DoingLio</small>
       <h2>Hoy, tres especialistas.<br><em>Muchos mundos. Una misma puerta.</em></h2>
-      <p>No son módulos de un menú. Son especialistas independientes, cada uno construido para entender un problema concreto y llevarlo de punta a punta.</p>
+      <p id="capitan" style="scroll-margin-top:calc(var(--top-height, 80px) + 12px)">No son módulos de un menú. Son especialistas independientes, cada uno construido para entender un problema concreto y llevarlo de punta a punta.</p>
     </div>
     <div class="systems">
       <a class="card rodolfo reveal" id="open-capitan" href="https://duiliomf.github.io/capitan-rodolfo/" target="_self">
         <span class="num">01</span><span class="signal"></span><span class="card-art"><i></i></span>
-        <span class="eyebrow">ESTACIÓN DE SERVICIO</span><h3 id="capitan">Capitán Rodolfo</h3>
+        <span class="eyebrow">ESTACIÓN DE SERVICIO</span><h3>Capitán Rodolfo</h3>
         <p>Combustible, tanques, surtidores, despachos, ventas y cobros dentro del tablero vivo de la estación.</p>
         <span class="flow">tanque → surtidor → auto → cobro</span>
         <span class="meta" id="capitan-meta">CAPITÁN · verificando versión…</span><span class="go">↗</span>
@@ -282,6 +282,10 @@ radial-gradient(circle at 50% 42%,#2b2218,#0f0d0a 67%);border:1px solid #d7ad5d7
 
 <script>
 (function(){
+  const header=document.querySelector('.top');
+  const measureHeader=()=>document.documentElement.style.setProperty('--top-height',header.offsetHeight+'px');
+  measureHeader();
+  if(window.ResizeObserver) new ResizeObserver(measureHeader).observe(header);
   const items=document.querySelectorAll('.reveal');
   const io=new IntersectionObserver(entries=>entries.forEach(e=>{if(e.isIntersecting)e.target.classList.add('visible')}),{threshold:.12});
   items.forEach(x=>io.observe(x));
