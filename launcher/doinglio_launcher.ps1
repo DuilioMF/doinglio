@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $Root = "C:\Sistemas\DoingLioLauncher"
@@ -79,7 +79,8 @@ function Expand-Repo([string]$Repo,[string]$Destination,[string]$Work){
   New-Item -ItemType Directory -Force -Path $extract | Out-Null
   $url = "https://github.com/DuilioMF/$Repo/archive/refs/heads/main.zip"
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip -TimeoutSec 60
-  Expand-Archive -Path $zip -DestinationPath $extract -Force
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($zip,$extract)
   $source = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
   if($null -eq $source){ throw "No pude extraer $Repo" }
   New-Item -ItemType Directory -Force -Path $Destination | Out-Null
