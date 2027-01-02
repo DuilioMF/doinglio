@@ -7,6 +7,10 @@ $BuildRuntime = "C:\Sistemas\DoingLioRuntime.new"
 $Connector = "C:\Sistemas\DoingLioConnector"
 $BridgeDir = Join-Path $Connector "bridge"
 $Bridge = Join-Path $BridgeDir "capitan_rodolfo_local.ps1"
+$SqlWorker = Join-Path $BridgeDir "doinglio_sql_queue_worker.ps1"
+$CoreLink = Join-Path $BridgeDir "doinglio_core_link.ps1"
+$WorkerStamp = Join-Path $Connector "worker-version.txt"
+$WorkerNeedsRestart = $true
 $VersionFile = Join-Path $Connector "VERSION"
 $Allowlist = Join-Path $Connector "sp_allowlist.json"
 $ServerScript = Join-Path $Root "doinglio_web_server.ps1"
@@ -110,6 +114,28 @@ function Stop-ManagedBridge {
   }
   Start-Sleep -Milliseconds 400
 }
+function Get-ManagedWorkers {
+  $paths=@($SqlWorker,
+    (Join-Path $Runtime 'capitan-rodolfo\bridge\doinglio_sql_queue_worker.ps1'),
+    'C:\Sistemas\DoingLio\bridge\doinglio_sql_queue_worker.ps1',
+    'C:\Sistemas\DoingLio\capitan-rodolfo\bridge\doinglio_sql_queue_worker.ps1')
+  $patterns=@($paths | ForEach-Object { [regex]::Escape($_) })
+  $matcher='(?i)(?:^|\s)-File\s+["'']?(?:'+($patterns -join '|')+')(?:["'']|\s|$)'
+  @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop |
+    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -match $matcher })
+}
+function Stop-ManagedWorker {
+  # Stop only this installation's queue task and recognized worker scripts.
+  try { & schtasks.exe /End /TN "CapitanRodolfoSqlQueue" 2>$null | Out-Null } catch {}
+  foreach($proc in @(Get-ManagedWorkers)){
+    Log ("Deteniendo trabajador WhatsApp anterior PID="+$proc.ProcessId)
+    try{Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop}
+    catch{if(Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue){throw "No se pudo detener el trabajador WhatsApp anterior PID=$($proc.ProcessId)"}}
+  }
+  Start-Sleep -Milliseconds 400
+  if(@(Get-ManagedWorkers).Count){throw "Todavia hay un trabajador WhatsApp de DoingLio anterior"}
+  Remove-Item $WorkerStamp -Force -ErrorAction SilentlyContinue
+}
 function Stop-PreviousWeb {
   # El pid guardado puede haber sido reutilizado. Validar la linea de comandos.
   foreach($proc in @(Get-ManagedProcesses $ServerScript)){
@@ -198,6 +224,28 @@ try {
     }
   }
 
+  # Copiar y validar todos los componentes del mismo release antes de iniciar.
+  $workerSource=Join-Path $BuildRuntime 'capitan-rodolfo\bridge\doinglio_sql_queue_worker.ps1'
+  $coreSource=Join-Path $BuildRuntime 'capitan-rodolfo\bridge\doinglio_core_link.ps1'
+  foreach($source in @($workerSource,$coreSource)){
+    if(-not (Test-Path $source)){throw "El release de Capitan no incluye todos los componentes de WhatsApp"}
+    $tokens=$null;$parseErrors=$null
+    [System.Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$parseErrors)|Out-Null
+    if($parseErrors.Count){throw "El componente WhatsApp descargado tiene errores de sintaxis"}
+  }
+  $workerHash=(Get-FileHash -LiteralPath $workerSource -Algorithm SHA256).Hash
+  $workerMarker=$NewConnectorVersion+':'+$workerHash
+  if(-not $CI){
+    $previousMarker=if(Test-Path $WorkerStamp){(Get-Content -LiteralPath $WorkerStamp -Raw).Trim()}else{''}
+    $workerProcesses=@(Get-ManagedWorkers)
+    $WorkerNeedsRestart=($previousMarker -ne $workerMarker -or $workerProcesses.Count -ne 1 -or -not (Test-Path $SqlWorker))
+    if(-not $WorkerNeedsRestart){$WorkerNeedsRestart=((Get-FileHash -LiteralPath $SqlWorker -Algorithm SHA256).Hash -ne $workerHash -or $workerProcesses[0].CommandLine -notmatch [regex]::Escape($SqlWorker))}
+    if($WorkerNeedsRestart){Stop-ManagedWorker}
+  }
+  Copy-Item -LiteralPath $workerSource -Destination $SqlWorker -Force
+  Copy-Item -LiteralPath $coreSource -Destination $CoreLink -Force
+  Log ("Componentes WhatsApp sincronizados con Capitan v"+$NewConnectorVersion)
+
   # Copiar el componente SQL desde la misma version de Capitan que acabamos de bajar.
   Copy-Item (Join-Path $BuildRuntime "capitan-rodolfo\bridge\capitan_rodolfo_local.ps1") $Bridge -Force
   Copy-Item (Join-Path $BuildRuntime "capitan-rodolfo\VERSION") $VersionFile -Force
@@ -279,6 +327,26 @@ if(-not $CI){
 
   if($connectorPort){
     Log ("Conector SQL v$ExpectedConnectorVersion listo puerto " + $connectorPort)
+    # The worker is a separate process: start it after the bridge responds.
+    try {
+      if(-not (Test-Path $SqlWorker)){throw 'Falta el trabajador WhatsApp instalado'}
+      if($WorkerNeedsRestart -or @(Get-ManagedWorkers).Count -eq 0){
+        if(@(Get-ManagedWorkers).Count){Stop-ManagedWorker}
+        $workerOut=Join-Path $Connector 'worker.out.log'
+        $workerErr=Join-Path $Connector 'worker.err.log'
+        $workerProcess=Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru -ArgumentList @(
+          "-NoProfile","-ExecutionPolicy","Bypass","-File",$SqlWorker
+        ) -RedirectStandardOutput $workerOut -RedirectStandardError $workerErr
+        Start-Sleep -Milliseconds 700
+        $workerProcess.Refresh()
+        if($workerProcess.HasExited){throw 'El trabajador WhatsApp termino al iniciar. Revisar worker.err.log'}
+        $hash=(Get-FileHash -LiteralPath $SqlWorker -Algorithm SHA256).Hash
+        [IO.File]::WriteAllText($WorkerStamp,($ExpectedConnectorVersion+':'+$hash))
+        Log ("Trabajador WhatsApp v"+$ExpectedConnectorVersion+" iniciado PID="+$workerProcess.Id)
+      } else {
+        Log ("Trabajador WhatsApp v"+$ExpectedConnectorVersion+" ya activo")
+      }
+    }catch{Log ("ERROR iniciando trabajador WhatsApp: "+$_.Exception.Message)}
     try {
       @{ok=$true;port=[int]$connectorPort;version=$ExpectedConnectorVersion;updatedAt=(Get-Date).ToString("o")} |
         ConvertTo-Json | Set-Content -Path (Join-Path $Runtime "connector.json") -Encoding UTF8

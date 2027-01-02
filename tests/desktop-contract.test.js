@@ -80,3 +80,10 @@ assert.equal(lola.elements.length,1,'Lola inherits window toolbar');
 const publicSite = fakeWindow('https://duiliomf.github.io/doinglio/',new Map(),undefined);
 assert.equal(publicSite.elements.length,0,'Public browser tab has no nonfunctional close control');
 console.log('OK: Desktop build dinámico, splash alineado y maximizado desde el arranque, cancel button, shared toolbar, specialist inheritance and isolated exit.');
+
+assert(launcher.includes('Copy-Item -LiteralPath $workerSource -Destination $SqlWorker'), 'Launcher updates the WhatsApp worker');
+assert(launcher.includes('Copy-Item -LiteralPath $coreSource -Destination $CoreLink'), 'Launcher updates the core helper');
+assert(launcher.includes('Stop-ManagedWorker'), 'Launcher retires the old worker');
+assert(launcher.includes('"-NoProfile","-ExecutionPolicy","Bypass","-File",$SqlWorker'), 'Launcher starts the worker after SQL health');
+assert(launcher.includes('worker-version.txt'), 'Launcher tracks installed worker version separately');
+console.log('OK: worker synchronization and lifecycle included in desktop startup.');
